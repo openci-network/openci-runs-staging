@@ -1,0 +1,73 @@
+name: OpenCI
+run-name: "OpenCI ${{ inputs.run_id }} ${{ inputs.repo }}@${{ inputs.sha }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: 'Public repository to test, owner/name'
+        required: true
+        type: string
+      sha:
+        description: 'Full 40-character lowercase commit SHA'
+        required: true
+        type: string
+      run_id:
+        description: 'Run identifier (UUID)'
+        required: true
+        type: string
+      timeout_sec:
+        description: 'Test timeout in seconds, 1..300'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  openci:
+    name: OpenCI
+    runs-on: [self-hosted, fishbowl]
+    timeout-minutes: 5
+    steps:
+      - name: Fetch pinned scripts
+        env:
+          OPENCI_SELF_REPO: ${{ github.repository }}
+          OPENCI_SELF_SHA: ${{ github.sha }}
+        run: |
+          export LC_ALL=C
+          fail() { echo 'OPENCI_REPORT:eyJzdGF0dXMiOiJlcnJvciIsImxvZyI6ImNvdWxkIG5vdCBmZXRjaCB0aGUgT3BlbkNJIGJ1bmRsZSJ9'; exit 1; }
+          [[ $OPENCI_SELF_REPO =~ ^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$ ]] || fail
+          [[ $OPENCI_SELF_SHA =~ ^[0-9a-f]{40}$ ]] || fail
+          dir="$RUNNER_TEMP/openci"
+          rm -rf "$dir"
+          mkdir -m 700 "$dir"
+          base="https://raw.githubusercontent.com/$OPENCI_SELF_REPO/$OPENCI_SELF_SHA/openci"
+          for file in run.sh sandbox.sh provision.sh docker-shim.sh report.mjs batch.js; do
+            curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --silent --show-error --max-redirs 0 \
+              --retry 3 --connect-timeout 15 --max-time 60 --max-filesize 4194304 \
+              --output "$dir/$file" "$base/$file" || fail
+          done
+
+      - name: Run tests in the sandbox
+        env:
+          OPENCI_REPO: ${{ inputs.repo }}
+          OPENCI_SHA: ${{ inputs.sha }}
+          OPENCI_RUN_ID: ${{ inputs.run_id }}
+          OPENCI_TIMEOUT_SEC: ${{ inputs.timeout_sec }}
+        run: bash "$RUNNER_TEMP/openci/run.sh"
+
+      - name: Clean up
+        if: always()
+        run: |
+          label="openci.job=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if command -v docker >/dev/null 2>&1; then
+            docker ps -aq --filter "label=$label" 2>/dev/null | xargs -r docker rm -f >/dev/null 2>&1 || true
+            docker rmi -f "openci-empty:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >/dev/null 2>&1 || true
+          fi
+          chmod -R u+w "$RUNNER_TEMP/openci" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/openci"

@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Downloads the pinned toolchains and unpacks them as self-contained runtime roots.
+#   usage: provision.sh <dest>        creates <dest>/{bun,go,node,python}
+# Every archive is verified against the checksum pinned below before it is unpacked. Bun runs the
+# runner itself; Go, Node and Python are only ever executed inside the sandbox.
+set -euo pipefail
+export LC_ALL=C
+umask 022
+
+GO_URL=https://go.dev/dl/go1.27.5.linux-amd64.tar.gz
+GO_SUM=sha256:174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+NODE_URL=https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-x64.tar.gz
+NODE_SUM=sha256:dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937
+PYTHON_URL='https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-x86_64-unknown-linux-gnu-install_only.tar.gz'
+PYTHON_SUM=sha256:f047c0214cc4e037b2189b0d48be9e499bb51d8342fe981d4584b2e1414f9740
+BUN_URL=https://registry.npmjs.org/@oven/bun-linux-x64/-/bun-linux-x64-1.4.5.tgz
+BUN_SUM=sha512:2165fd0442e8187014b4ca2791e49a35a6705f3464fa80f0e8c93e1c115777728760804d06c20646ea4c64f7203680db2692eeea00098c8a0854f66db75689d6
+
+dest=${1:?usage: provision.sh <dest>}
+mkdir -p "$dest/downloads"
+
+# fetch_root <name> <url> <algo:hex> <strip>
+fetch_root() {
+  local name=$1 url=$2 algo=${3%%:*} sum=${3#*:} strip=$4 file=$dest/downloads/$1.tgz
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --silent --show-error --location --max-redirs 5 \
+    --retry 3 --connect-timeout 15 --max-time 150 --max-filesize 262144000 --output "$file" "$url"
+  printf '%s  %s\n' "$sum" "$file" | "${algo}sum" --check --status
+  mkdir -p "$dest/$name"
+  tar -xzf "$file" -C "$dest/$name" --strip-components="$strip" --no-same-owner
+  rm -f "$file"
+}
+
+# The Node and Python binaries link against the host's glibc, which the sandbox does not have.
+# Copy exactly the libraries ldd resolves, plus the dynamic loader, into the root's own lib/.
+add_host_libraries() {
+  local root=$1 exe=$2 listing lib
+  listing=$(ldd "$root/bin/$exe")
+  if grep -q 'not found' <<<"$listing"; then echo "host libraries missing for $exe" >&2; return 1; fi
+  mkdir -p "$root/lib"
+  while read -r lib; do
+    cp -L "$lib" "$root/lib/${lib##*/}"
+  done < <(grep -oE '/[^ ]+ \(0x' <<<"$listing" | sed 's/ (0x$//')
+  [[ -f $root/lib/ld-linux-x86-64.so.2 ]]
+}
+
+fetch_root bun "$BUN_URL" "$BUN_SUM" 1 &
+pids=($!)
+fetch_root go "$GO_URL" "$GO_SUM" 1 &
+pids+=($!)
+fetch_root node "$NODE_URL" "$NODE_SUM" 1 &
+pids+=($!)
+fetch_root python "$PYTHON_URL" "$PYTHON_SUM" 1 &
+pids+=($!)
+for pid in "${pids[@]}"; do wait "$pid"; done
+
+add_host_libraries "$dest/node" node
+add_host_libraries "$dest/python" python3
+rmdir "$dest/downloads"
