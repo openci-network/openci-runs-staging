@@ -63,8 +63,7 @@ var NODE_TEST_ARGV = [`${SANDBOX_NODE_ROOT}/bin/node`, "--test", "--test-reporte
 var PYTHON_DISCOVER = [
   "import sys, unittest",
   'sys.path[:0] = ["/work/src", "/work"]',
-  "loader = unittest.TestLoader()",
-  "suite = unittest.TestSuite(loader.discover(start) for start in sys.argv[1:])",
+  "suite = unittest.TestSuite(unittest.TestLoader().discover(start) for start in sys.argv[1:])",
   "sys.exit(not unittest.TextTestRunner().run(suite).wasSuccessful())"
 ].join(`
 `);
@@ -86,13 +85,17 @@ var lastCount = (pattern, log) => {
   const matches = [...log.matchAll(pattern)];
   return Number(matches[matches.length - 1]?.[1] ?? 0);
 };
-var NODE_EMPTY_FILE_POINT = /^ok \d+ - \S+\.[cm]?js$/gm;
+var NODE_TEST_FILE_PATH = /(^|\/)(?:test\/.+|[^/]*(?:\.test|[-_]test)|test-[^/]*|test)\.(?:[cm]?js)$/;
+var nodeEmptyFilePoints = (log) => [...log.matchAll(/^ok \d+ - (.+)$/gm)].filter((match) => {
+  const title = match[1] ?? "";
+  return !title.includes("node_modules/") && NODE_TEST_FILE_PATH.test(title);
+}).length;
 function passedTests(ecosystem, log) {
   switch (ecosystem) {
     case "go":
       return null;
     case "node":
-      return lastCount(/^# pass (\d+)$/gm, log) - (log.match(NODE_EMPTY_FILE_POINT) ?? []).length;
+      return lastCount(/^# pass (\d+)$/gm, log) - nodeEmptyFilePoints(log);
     case "python": {
       const lines = log.split(`
 `);
