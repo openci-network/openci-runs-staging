@@ -31,14 +31,15 @@ const encode = (status, log) => MARKER + Buffer.from(JSON.stringify({ status, lo
 
 /** Keeps the start and, preferably, the end of the log; the end is where test failures are reported. */
 function fit(status, log) {
+  const whole = encode(status, log);
+  if (Buffer.byteLength(whole) <= MAX_LINE_BYTES) return whole;
   const chars = Array.from(log);
   const render = (keep) => {
-    if (keep >= chars.length) return log;
     const head = Math.floor(keep / 4);
     return chars.slice(0, head).join("") + CUT + chars.slice(chars.length - (keep - head)).join("");
   };
   let lo = 0;
-  let hi = chars.length;
+  let hi = chars.length - 1;
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
     if (Buffer.byteLength(encode(status, render(mid))) <= MAX_LINE_BYTES) lo = mid;
