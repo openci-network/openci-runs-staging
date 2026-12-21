@@ -107,6 +107,41 @@ function passedTests(ecosystem, log) {
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync as readFileSync2, rmSync } from "fs";
 
 // runner/src/logcapture.ts
+function utf8CharLength(lead) {
+  if (lead < 128)
+    return 1;
+  if (lead >= 192 && lead < 224)
+    return 2;
+  if (lead >= 224 && lead < 240)
+    return 3;
+  if (lead >= 240 && lead < 248)
+    return 4;
+  return 1;
+}
+function completeUtf8PrefixLength(buf) {
+  let i = buf.length - 1;
+  while (i >= 0 && buf.length - i < 4) {
+    const byte = buf[i];
+    if (byte === undefined || (byte & 192) !== 128)
+      break;
+    i -= 1;
+  }
+  const lead = buf[i];
+  if (lead === undefined)
+    return buf.length;
+  return buf.length - i < utf8CharLength(lead) ? i : buf.length;
+}
+function utf8TailStart(buf) {
+  let i = 0;
+  while (i < buf.length) {
+    const byte = buf[i];
+    if (byte === undefined || (byte & 192) !== 128)
+      break;
+    i += 1;
+  }
+  return i;
+}
+
 class LogCapture {
   total = 0;
   head = [];
@@ -135,10 +170,13 @@ class LogCapture {
   }
   text() {
     const dropped = this.total - this.headBytes - this.tail.byteLength;
-    const marker = dropped > 0 ? `
+    if (dropped === 0)
+      return Buffer.concat([...this.head, this.tail]).toString("utf8");
+    const head = Buffer.concat(this.head);
+    const marker = `
 [... ${dropped} bytes of output truncated ...]
-` : "";
-    return Buffer.concat(this.head).toString("utf8") + marker + this.tail.toString("utf8");
+`;
+    return head.subarray(0, completeUtf8PrefixLength(head)).toString("utf8") + marker + this.tail.subarray(utf8TailStart(this.tail)).toString("utf8");
   }
 }
 
