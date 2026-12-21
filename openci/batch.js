@@ -367,10 +367,14 @@ ${log}` };
   return { outcome: "exited", exitCode, log };
 }
 
+// runner/src/source.ts
+import { Readable, Transform, Writable } from "stream";
+import { pipeline } from "stream/promises";
+import { createGunzip } from "zlib";
+
 // runner/src/archive.ts
-import { mkdirSync as mkdirSync2, writeFileSync } from "fs";
+import { closeSync as closeSync2, existsSync as existsSync2, mkdirSync as mkdirSync2, openSync as openSync2, realpathSync, symlinkSync, writeSync } from "fs";
 import { dirname, resolve, sep } from "path";
-import { gunzipSync } from "zlib";
 var TOO_LARGE = "repository is too large for OpenCI:";
 var megabytes = (bytes) => {
   const mb = bytes / (1024 * 1024);
@@ -451,96 +455,176 @@ function splitEntryPath(raw, isDir) {
   const [top, ...rel] = parts;
   return { top, rel };
 }
-function extractTarGz(gz, destDir, limits) {
-  let tar;
-  try {
-    tar = gunzipSync(gz, { maxOutputLength: limits.maxUnpackedBytes + (limits.maxEntries + 2) * PER_ENTRY_TAR_OVERHEAD });
-  } catch (e) {
-    const code = e.code;
-    throw new ArchiveError(code === "ERR_BUFFER_TOO_LARGE" ? unpackedCap(limits) : `archive is not valid gzip: ${e.message}`);
+var MAX_META_BYTES = 1024 * 1024;
+
+class TarExtractor {
+  #root;
+  #limits;
+  #header = new Uint8Array(BLOCK);
+  #headerGot = 0;
+  #body;
+  #pad = 0;
+  #seen = 0;
+  #entries = 0;
+  #bytes = 0;
+  #top;
+  #pendingPax;
+  #pendingLongName;
+  #terminated = false;
+  #links = [];
+  #skippedLinks = 0;
+  constructor(destDir, limits) {
+    this.#root = resolve(destDir);
+    this.#limits = limits;
+    mkdirSync2(this.#root, { recursive: true, mode: 448 });
   }
-  const root = resolve(destDir);
-  mkdirSync2(root, { recursive: true, mode: 448 });
-  let pos = 0;
-  let entries = 0;
-  let bytes = 0;
-  let top;
-  let pendingPax;
-  let pendingLongName;
-  let terminated = false;
-  while (pos + BLOCK <= tar.length) {
-    const header = tar.subarray(pos, pos + BLOCK);
+  push(chunk) {
+    this.#seen += chunk.length;
+    if (this.#seen > this.#limits.maxUnpackedBytes + (this.#limits.maxEntries + 2) * PER_ENTRY_TAR_OVERHEAD) {
+      throw new ArchiveError(unpackedCap(this.#limits));
+    }
+    let i = 0;
+    while (i < chunk.length && !this.#terminated) {
+      const body = this.#body;
+      if (body) {
+        const n = Math.min(body.kind === "meta" ? body.data.length - body.got : body.left, chunk.length - i);
+        if (body.kind === "file") {
+          writeSync(body.fd, chunk, i, n);
+          body.left -= n;
+        } else if (body.kind === "meta") {
+          body.data.set(chunk.subarray(i, i + n), body.got);
+          body.got += n;
+        } else
+          body.left -= n;
+        i += n;
+        if ((body.kind === "meta" ? body.data.length - body.got : body.left) === 0)
+          this.#finishBody(body);
+        continue;
+      }
+      if (this.#pad > 0) {
+        const n = Math.min(this.#pad, chunk.length - i);
+        this.#pad -= n;
+        i += n;
+        continue;
+      }
+      const n = Math.min(BLOCK - this.#headerGot, chunk.length - i);
+      this.#header.set(chunk.subarray(i, i + n), this.#headerGot);
+      this.#headerGot += n;
+      i += n;
+      if (this.#headerGot === BLOCK) {
+        this.#headerGot = 0;
+        this.#onHeader(this.#header);
+      }
+    }
+  }
+  end() {
+    if (!this.#terminated)
+      throw new ArchiveError("truncated tar archive");
+    if (this.#entries === 0)
+      throw new ArchiveError("archive is empty");
+    for (const { target, linkname } of this.#links) {
+      const parent = realpathSync(dirname(target));
+      const inside = (p) => p === this.#root || p.startsWith(this.#root + sep);
+      if (linkname.startsWith("/") || !inside(parent) || !inside(resolve(parent, linkname)) || existsSync2(target)) {
+        this.#skippedLinks++;
+        continue;
+      }
+      symlinkSync(linkname, target);
+    }
+    return { entries: this.#entries, bytes: this.#bytes, skippedLinks: this.#skippedLinks };
+  }
+  abort() {
+    if (this.#body?.kind === "file")
+      closeSync2(this.#body.fd);
+    this.#body = undefined;
+  }
+  #finishBody(body) {
+    this.#body = undefined;
+    if (body.kind === "file")
+      closeSync2(body.fd);
+    else if (body.kind === "meta" && body.type === "x") {
+      this.#pendingPax = parsePax(body.data);
+      if (this.#pendingPax.has("size"))
+        throw new ArchiveError("pax size override is not supported");
+    } else if (body.kind === "meta")
+      this.#pendingLongName = cString(body.data);
+  }
+  #startBody(size, body) {
+    this.#pad = Math.ceil(size / BLOCK) * BLOCK - size;
+    if (body && size > 0)
+      this.#body = body;
+    else if (body)
+      this.#finishBody(body);
+  }
+  #onHeader(header) {
     if (header.every((b) => b === 0)) {
-      terminated = true;
-      break;
+      this.#terminated = true;
+      return;
     }
     verifyChecksum(header);
     const size = octal(header.subarray(124, 136), "size");
     const type = String.fromCharCode(header[156] ?? 0);
-    const dataStart = pos + BLOCK;
-    if (dataStart + size > tar.length)
-      throw new ArchiveError("truncated tar archive");
-    const data = tar.subarray(dataStart, dataStart + size);
-    pos = dataStart + Math.ceil(size / BLOCK) * BLOCK;
     if (type === "g")
-      continue;
-    if (type === "x") {
-      pendingPax = parsePax(data);
-      if (pendingPax.has("size"))
-        throw new ArchiveError("pax size override is not supported");
-      continue;
-    }
-    if (type === "L") {
-      pendingLongName = cString(data);
-      continue;
+      return this.#startBody(size, { kind: "skip", left: size });
+    if (type === "x" || type === "L") {
+      if (size > MAX_META_BYTES)
+        throw new ArchiveError("tar metadata record is too large");
+      return this.#startBody(size, { kind: "meta", type, data: new Uint8Array(size), got: 0 });
     }
     const isDir = type === "5";
     const isFile = type === "0" || type === "\x00" || type === "7";
-    if (!isDir && !isFile)
-      throw new ArchiveError(`unsupported archive entry type ${JSON.stringify(type)} (links, devices and fifos are rejected)`);
+    const isLink = type === "2";
+    if (!isDir && !isFile && !isLink)
+      throw new ArchiveError(`unsupported archive entry type ${JSON.stringify(type)} (hard links, devices and fifos are rejected)`);
     const prefix = header.subarray(257, 262).every((b, i) => b === "ustar".charCodeAt(i)) ? cString(header.subarray(345, 500)) : "";
     const name = cString(header.subarray(0, 100));
-    const rawPath = pendingPax?.get("path") ?? pendingLongName ?? (prefix ? `${prefix}/${name}` : name);
-    pendingPax = undefined;
-    pendingLongName = undefined;
-    if (++entries > limits.maxEntries)
-      throw new ArchiveError(`${TOO_LARGE} more than ${limits.maxEntries} files, over the file-count limit`);
+    const rawPath = this.#pendingPax?.get("path") ?? this.#pendingLongName ?? (prefix ? `${prefix}/${name}` : name);
+    const linkname = this.#pendingPax?.get("linkpath") ?? cString(header.subarray(157, 257));
+    this.#pendingPax = undefined;
+    this.#pendingLongName = undefined;
+    if (++this.#entries > this.#limits.maxEntries) {
+      throw new ArchiveError(`${TOO_LARGE} more than ${this.#limits.maxEntries} files, over the file-count limit`);
+    }
     const { top: entryTop, rel } = splitEntryPath(rawPath, isDir);
-    top ??= entryTop;
-    if (entryTop !== top)
+    this.#top ??= entryTop;
+    if (entryTop !== this.#top)
       throw new ArchiveError("archive must contain a single top-level directory");
     if (rel.length === 0) {
       if (!isDir)
         throw new ArchiveError("top-level archive entry must be a directory");
-      continue;
+      return this.#startBody(size, { kind: "skip", left: size });
     }
-    const target = resolve(root, ...rel);
-    if (!target.startsWith(root + sep))
+    const target = resolve(this.#root, ...rel);
+    if (!target.startsWith(this.#root + sep))
       throw new ArchiveError(`archive path escapes destination: ${rawPath}`);
     try {
       if (isDir) {
         mkdirSync2(target, { recursive: true, mode: 493 });
-        continue;
+        return this.#startBody(size, { kind: "skip", left: size });
       }
-      if (size > limits.maxFileBytes)
-        throw new ArchiveError(`${TOO_LARGE} ${rawPath} is ${megabytes(size)} MB, over the ${megabytes(limits.maxFileBytes)} MB per-file limit`);
-      bytes += size;
-      if (bytes > limits.maxUnpackedBytes)
-        throw new ArchiveError(unpackedCap(limits));
+      if (isLink) {
+        if (linkname === "" || linkname.length > MAX_PATH || /[\u0000]/.test(linkname))
+          throw new ArchiveError(`invalid symlink target: ${rawPath}`);
+        mkdirSync2(dirname(target), { recursive: true, mode: 493 });
+        this.#links.push({ target, linkname });
+        return this.#startBody(size, { kind: "skip", left: size });
+      }
+      if (size > this.#limits.maxFileBytes) {
+        throw new ArchiveError(`${TOO_LARGE} ${rawPath} is ${megabytes(size)} MB, over the ${megabytes(this.#limits.maxFileBytes)} MB per-file limit`);
+      }
+      this.#bytes += size;
+      if (this.#bytes > this.#limits.maxUnpackedBytes)
+        throw new ArchiveError(unpackedCap(this.#limits));
       mkdirSync2(dirname(target), { recursive: true, mode: 493 });
       const executable = (octal(header.subarray(100, 108), "mode") & 73) !== 0;
-      writeFileSync(target, data, { flag: "wx", mode: executable ? 493 : 420 });
+      const fd = openSync2(target, "wx", executable ? 493 : 420);
+      this.#startBody(size, { kind: "file", fd, left: size, path: rawPath });
     } catch (e) {
       if (e instanceof ArchiveError)
         throw e;
       throw new ArchiveError(`cannot extract ${rawPath}: ${e.message}`);
     }
   }
-  if (!terminated)
-    throw new ArchiveError("truncated tar archive");
-  if (entries === 0)
-    throw new ArchiveError("archive is empty");
-  return { entries, bytes };
 }
 
 // runner/src/source.ts
@@ -549,7 +633,7 @@ class SourceError extends Error {
 var OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 var REPO = /^[A-Za-z0-9._-]{1,100}$/;
 var SHA = /^[0-9a-f]{40}$/;
-var FETCH_TIMEOUT_MS = 60000;
+var FETCH_TIMEOUT_MS = 180000;
 function parseRepoRef(repo, sha) {
   const [owner, name, ...extra] = repo.split("/");
   if (!owner || !name || extra.length > 0 || !OWNER.test(owner) || !REPO.test(name) || name === "." || name === "..") {
@@ -559,7 +643,22 @@ function parseRepoRef(repo, sha) {
     throw new SourceError("sha must be a full 40-character lowercase hex commit id");
   return { owner, name, sha };
 }
-async function downloadCapped(url, maxBytes) {
+async function* chunks(body) {
+  const reader = body.getReader();
+  try {
+    for (;; ) {
+      const { done, value } = await reader.read();
+      if (done)
+        return;
+      yield value;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+async function fetchArchive(cfg, ref, destDir) {
+  const url = `${cfg.archiveBase}/${ref.owner}/${ref.name}/tar.gz/${ref.sha}`;
+  const maxBytes = cfg.limits.maxArchiveBytes;
   let res;
   try {
     res = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), headers: { "user-agent": "openci-runner" } });
@@ -570,33 +669,43 @@ async function downloadCapped(url, maxBytes) {
     throw new SourceError(`source download returned HTTP ${res.status}`);
   const declared = Number(res.headers.get("content-length") ?? 0);
   if (declared > maxBytes) {
+    await res.body.cancel().catch(() => {});
     throw new SourceError(`${TOO_LARGE} ${megabytes(declared)} MB compressed, over the ${megabytes(maxBytes)} MB download limit`);
   }
-  const chunks = [];
-  let total = 0;
-  const reader = res.body.getReader();
-  try {
-    for (;; ) {
-      const { done, value } = await reader.read();
-      if (done)
-        break;
-      total += value.byteLength;
-      if (total > maxBytes)
-        throw new SourceError(`${TOO_LARGE} more than ${megabytes(maxBytes)} MB compressed, over the download limit`);
-      chunks.push(value);
+  const extractor = new TarExtractor(destDir, cfg.limits);
+  let received = 0;
+  const capped = new Transform({
+    transform(chunk, _encoding, done) {
+      received += chunk.byteLength;
+      if (received > maxBytes)
+        done(new SourceError(`${TOO_LARGE} more than ${megabytes(maxBytes)} MB compressed, over the download limit`));
+      else
+        done(null, chunk);
     }
+  });
+  const sink = new Writable({
+    write(chunk, _encoding, done) {
+      try {
+        extractor.push(chunk);
+        done();
+      } catch (e) {
+        done(e);
+      }
+    }
+  });
+  try {
+    await pipeline(Readable.from(chunks(res.body)), capped, createGunzip(), sink);
+    extractor.end();
   } catch (e) {
-    await reader.cancel().catch(() => {});
-    if (e instanceof SourceError)
+    if (e instanceof SourceError || e instanceof ArchiveError)
       throw e;
+    const code = e.code;
+    if (typeof code === "string" && code.startsWith("Z_"))
+      throw new ArchiveError(`archive is not valid gzip: ${e.message}`);
     throw new SourceError(`source download failed: ${e.message}`);
+  } finally {
+    extractor.abort();
   }
-  return Buffer.concat(chunks);
-}
-async function fetchArchive(cfg, ref, destDir) {
-  const url = `${cfg.archiveBase}/${ref.owner}/${ref.name}/tar.gz/${ref.sha}`;
-  const gz = await downloadCapped(url, cfg.limits.maxArchiveBytes);
-  extractTarGz(gz, destDir, cfg.limits);
 }
 
 // runner/src/job.ts
@@ -671,6 +780,8 @@ function listTree(root, dir = "") {
   const files = [];
   for (const entry of readdirSync2(join3(root, dir), { withFileTypes: true })) {
     const path = dir === "" ? entry.name : `${dir}/${entry.name}`;
+    if (entry.isSymbolicLink())
+      continue;
     if (entry.isDirectory())
       files.push(...listTree(root, path));
     else
@@ -690,9 +801,13 @@ function parseBatchArgs(argv, maxTimeoutSec) {
     throw new SourceError(`timeoutSec must be an integer in 1..${maxTimeoutSec}`);
   return { ref: parseRepoRef(repo, sha), timeoutSec };
 }
+function testTimeoutSec(requestedSec, jobBudgetSec, elapsedSec) {
+  return jobBudgetSec > 0 ? Math.min(requestedSec, Math.floor(jobBudgetSec - elapsedSec)) : requestedSec;
+}
 var NO_LAYOUT = "no supported test layout: need go.mod, or package.json with test/*.js or *.test.js, or test*.py under src/ or tests/";
 async function runBatchJob(cfg, req, signal) {
   let jobDir;
+  const started = performance.now();
   try {
     jobDir = mkdtempSync2(join4(cfg.workDir, "job-"));
     const srcDir = join4(jobDir, "src");
@@ -708,8 +823,13 @@ async function runBatchJob(cfg, req, signal) {
     const root = cfg.runtimes[plan.ecosystem];
     if (!root)
       return withNote("error", "", `${RUNTIME_SPECS[plan.ecosystem].variable} is not set, so ${plan.ecosystem} projects cannot run`);
+    const elapsedSec = (performance.now() - started) / 1000;
+    const timeoutSec = testTimeoutSec(req.timeoutSec, cfg.jobBudgetSec, elapsedSec);
+    if (timeoutSec < 1) {
+      return withNote("error", "", `${TOO_LARGE} downloading and unpacking took ${Math.round(elapsedSec)}s of the ${cfg.jobBudgetSec}s job budget`);
+    }
     const sandbox = { bwrapPath: cfg.bwrapPath, prlimitPath: cfg.prlimitPath, workDir: cfg.workDir, limits: cfg.limits, toolchain: toolchainFor(plan.ecosystem, root, cfg.limits) };
-    const result = toJobResult(await runInSandbox(sandbox, { srcDir, statusFile: join4(jobDir, "status.jsonl"), argv: plan.argv, timeoutSec: req.timeoutSec, signal }), req.timeoutSec, cfg.limits.memoryBytes);
+    const result = toJobResult(await runInSandbox(sandbox, { srcDir, statusFile: join4(jobDir, "status.jsonl"), argv: plan.argv, timeoutSec, signal }), timeoutSec, cfg.limits.memoryBytes);
     const passed = passedTests(plan.ecosystem, result.log);
     if (result.status === "passed" && passed !== null && passed < 1)
       return withNote("failed", result.log, "no passing tests were executed");
@@ -723,7 +843,7 @@ async function runBatchJob(cfg, req, signal) {
 }
 
 // runner/src/config.ts
-import { existsSync as existsSync2, mkdirSync as mkdirSync3, readFileSync as readFileSync4, realpathSync, statSync as statSync2 } from "fs";
+import { existsSync as existsSync3, mkdirSync as mkdirSync3, readFileSync as readFileSync4, realpathSync as realpathSync2, statSync as statSync2 } from "fs";
 import { isAbsolute, join as join5 } from "path";
 import { tmpdir } from "os";
 class ConfigError extends Error {
@@ -753,7 +873,7 @@ function parseBase(raw, key) {
   return url.href.replace(/\/+$/, "");
 }
 function requireExecutable(path, key) {
-  if (!isAbsolute(path) || !existsSync2(path))
+  if (!isAbsolute(path) || !existsSync3(path))
     throw new ConfigError(`${key} must be an absolute path to an existing binary`);
   return path;
 }
@@ -763,13 +883,13 @@ function prepareWorkDir(path) {
   if (!st.isDirectory() || st.uid !== process.getuid?.() || (st.mode & 63) !== 0) {
     throw new ConfigError(`OPENCI_WORK_DIR ${path} must be a directory owned by this user with mode 0700`);
   }
-  return realpathSync(path);
+  return realpathSync2(path);
 }
 function runtimeRoot(raw, key, executable) {
-  if (!isAbsolute(raw) || !existsSync2(join5(raw, "bin", executable))) {
+  if (!isAbsolute(raw) || !existsSync3(join5(raw, "bin", executable))) {
     throw new ConfigError(`${key} must be an absolute runtime root containing bin/${executable}`);
   }
-  return realpathSync(raw);
+  return realpathSync2(raw);
 }
 function loadSandboxEnv(env) {
   const uid = process.getuid?.() ?? 0;
@@ -800,7 +920,7 @@ function loadBatchConfig(env) {
     if (raw)
       runtimes[ecosystem] = runtimeRoot(raw, variable, executable);
   }
-  return { ...loadSandboxEnv(env), runtimes };
+  return { ...loadSandboxEnv(env), runtimes, jobBudgetSec: intEnv(env, "OPENCI_JOB_BUDGET_SEC", 0, 0, 3600) };
 }
 
 // runner/src/batch.ts

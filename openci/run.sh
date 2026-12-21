@@ -10,7 +10,7 @@ OPENCI_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 WORK=$OPENCI_DIR/work
 RUNTIMES=$WORK/runtimes
 BUDGET_SEC=270
-FETCH_MARGIN_SEC=40
+TEARDOWN_SEC=15
 REPORTED=0
 
 # Any stray "::" in tool output stays inert for the rest of this step.
@@ -47,13 +47,18 @@ SANDBOX_MEM_MB=3072
 SANDBOX_CPUS=2
 SANDBOX_PIDS=256
 SANDBOX_TMP_MB=1024
-# Source caps sized so a 4 GB runner extracts in memory and still has room for the sandbox (measured: 32 MB / 151 MB / 15k files -> 0.5 GB RSS).
-SOURCE_ARCHIVE_MB=128
-SOURCE_UNPACKED_MB=512
-SOURCE_FILE_MB=64
-SOURCE_ENTRIES=50000
+# The source streams from GitHub to disk, so memory no longer bounds it: the caps follow the job time and the runner's free disk.
+SOURCE_ARCHIVE_MB=1024
+SOURCE_FILE_MB=1024
+SOURCE_ENTRIES=100000
+SOURCE_DISK_RESERVE_MB=1024
 
 mkdir -p -m 700 "$WORK"
+free_mb=$(df -Pm "$WORK" | awk 'NR == 2 { print $4 }')
+[[ $free_mb =~ ^[0-9]+$ ]] || die "could not read free disk space"
+SOURCE_UNPACKED_MB=$((free_mb - SOURCE_DISK_RESERVE_MB))
+((SOURCE_UNPACKED_MB > 4096)) && SOURCE_UNPACKED_MB=4096
+((SOURCE_UNPACKED_MB >= 256)) || die "repository is too large for OpenCI: the runner has only ${free_mb} MB of free disk"
 if ! bash "$OPENCI_DIR/provision.sh" "$RUNTIMES" >"$WORK/provision.log" 2>&1; then
   tail -n 5 "$WORK/provision.log"
   die "could not provision the pinned runtimes"
@@ -62,7 +67,7 @@ source "$OPENCI_DIR/sandbox.sh"
 select_sandbox "openci-empty:$job" "openci.job=$job" || die "no network-isolated sandbox could be started; refusing to run"
 
 remaining=$((BUDGET_SEC - SECONDS))
-test_timeout=$((remaining - FETCH_MARGIN_SEC))
+test_timeout=$((remaining - TEARDOWN_SEC))
 ((test_timeout > OPENCI_TIMEOUT_SEC)) && test_timeout=$OPENCI_TIMEOUT_SEC
 ((test_timeout >= 1)) || die "not enough time left in the job"
 
@@ -76,6 +81,7 @@ timeout --kill-after=5 "$((remaining - 5))" env -i \
   OPENCI_MAX_PROCS="$SANDBOX_PIDS" OPENCI_MAX_TIMEOUT_SEC=300 OPENCI_MAX_LOG_KB=16 \
   OPENCI_MAX_ARCHIVE_MB="$SOURCE_ARCHIVE_MB" OPENCI_MAX_UNPACKED_MB="$SOURCE_UNPACKED_MB" \
   OPENCI_MAX_FILE_MB="$SOURCE_FILE_MB" OPENCI_MAX_ENTRIES="$SOURCE_ENTRIES" \
+  OPENCI_JOB_BUDGET_SEC="$test_timeout" \
   "$RUNTIMES/bun/bin/bun" "$OPENCI_DIR/batch.js" "$OPENCI_REPO" "$OPENCI_SHA" "$test_timeout" \
   >"$result" 2>/dev/null </dev/null || true
 
