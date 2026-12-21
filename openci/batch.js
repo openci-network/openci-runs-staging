@@ -94,11 +94,28 @@ function passedTests(ecosystem, log) {
     case "node":
       return lastCount(/^# pass (\d+)$/gm, log) - (log.match(NODE_EMPTY_FILE_POINT) ?? []).length;
     case "python": {
-      const ok = /^OK(?: \((.*)\))?$/m.exec(log);
-      if (!ok)
+      const lines = log.split(`
+`);
+      let summaryIndex = -1;
+      let total = 0;
+      for (let i = lines.length - 1;i >= 0; i--) {
+        const ran = /^Ran (\d+) tests? in /.exec(lines[i] ?? "");
+        if (ran) {
+          summaryIndex = i;
+          total = Number(ran[1] ?? 0);
+          break;
+        }
+      }
+      if (summaryIndex < 0)
         return 0;
-      const excluded = [...(ok[1] ?? "").matchAll(/(?:skipped|expected failures)=(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
-      return lastCount(/^Ran (\d+) tests? in /gm, log) - excluded;
+      for (const line of lines.slice(summaryIndex + 1)) {
+        const ok = /^OK(?: \((.*)\))?$/.exec(line);
+        if (!ok)
+          continue;
+        const excluded = [...(ok[1] ?? "").matchAll(/(?:skipped|expected failures)=(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
+        return total - excluded;
+      }
+      return 0;
     }
   }
 }
