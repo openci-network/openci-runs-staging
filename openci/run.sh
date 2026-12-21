@@ -47,6 +47,11 @@ SANDBOX_MEM_MB=3072
 SANDBOX_CPUS=2
 SANDBOX_PIDS=256
 SANDBOX_TMP_MB=1024
+# Source caps sized so a 4 GB runner extracts in memory and still has room for the sandbox (measured: 32 MB / 151 MB / 15k files -> 0.5 GB RSS).
+SOURCE_ARCHIVE_MB=128
+SOURCE_UNPACKED_MB=512
+SOURCE_FILE_MB=64
+SOURCE_ENTRIES=50000
 
 mkdir -p -m 700 "$WORK"
 if ! bash "$OPENCI_DIR/provision.sh" "$RUNTIMES" >"$WORK/provision.log" 2>&1; then
@@ -69,6 +74,8 @@ timeout --kill-after=5 "$((remaining - 5))" env -i \
   OPENCI_GOROOT="$RUNTIMES/go" OPENCI_NODE_ROOT="$RUNTIMES/node" OPENCI_PYTHON_ROOT="$RUNTIMES/python" \
   OPENCI_MEM_MB="$SANDBOX_MEM_MB" OPENCI_CPUS="$SANDBOX_CPUS" OPENCI_TMP_MB="$SANDBOX_TMP_MB" \
   OPENCI_MAX_PROCS="$SANDBOX_PIDS" OPENCI_MAX_TIMEOUT_SEC=300 OPENCI_MAX_LOG_KB=16 \
+  OPENCI_MAX_ARCHIVE_MB="$SOURCE_ARCHIVE_MB" OPENCI_MAX_UNPACKED_MB="$SOURCE_UNPACKED_MB" \
+  OPENCI_MAX_FILE_MB="$SOURCE_FILE_MB" OPENCI_MAX_ENTRIES="$SOURCE_ENTRIES" \
   "$RUNTIMES/bun/bin/bun" "$OPENCI_DIR/batch.js" "$OPENCI_REPO" "$OPENCI_SHA" "$test_timeout" \
   >"$result" 2>/dev/null </dev/null || true
 

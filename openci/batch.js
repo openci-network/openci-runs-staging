@@ -371,6 +371,11 @@ ${log}` };
 import { mkdirSync as mkdirSync2, writeFileSync } from "fs";
 import { dirname, resolve, sep } from "path";
 import { gunzipSync } from "zlib";
+var TOO_LARGE = "repository is too large for OpenCI:";
+var megabytes = (bytes) => {
+  const mb = bytes / (1024 * 1024);
+  return mb < 10 ? Math.ceil(mb * 10) / 10 : Math.ceil(mb);
+};
 
 class ArchiveError extends Error {
 }
@@ -379,6 +384,7 @@ var MAX_COMPONENT = 255;
 var MAX_PATH = 1024;
 var MAX_DEPTH = 64;
 var PER_ENTRY_TAR_OVERHEAD = 3 * BLOCK + BLOCK;
+var unpackedCap = (limits) => `${TOO_LARGE} more than ${megabytes(limits.maxUnpackedBytes)} MB unpacked, over the unpacked limit`;
 function cString(buf) {
   const end = buf.indexOf(0);
   return decodeUtf8(end === -1 ? buf : buf.subarray(0, end));
@@ -451,7 +457,7 @@ function extractTarGz(gz, destDir, limits) {
     tar = gunzipSync(gz, { maxOutputLength: limits.maxUnpackedBytes + (limits.maxEntries + 2) * PER_ENTRY_TAR_OVERHEAD });
   } catch (e) {
     const code = e.code;
-    throw new ArchiveError(code === "ERR_BUFFER_TOO_LARGE" ? "archive exceeds the unpacked size cap" : `archive is not valid gzip: ${e.message}`);
+    throw new ArchiveError(code === "ERR_BUFFER_TOO_LARGE" ? unpackedCap(limits) : `archive is not valid gzip: ${e.message}`);
   }
   const root = resolve(destDir);
   mkdirSync2(root, { recursive: true, mode: 448 });
@@ -498,7 +504,7 @@ function extractTarGz(gz, destDir, limits) {
     pendingPax = undefined;
     pendingLongName = undefined;
     if (++entries > limits.maxEntries)
-      throw new ArchiveError("archive has too many entries");
+      throw new ArchiveError(`${TOO_LARGE} more than ${limits.maxEntries} files, over the file-count limit`);
     const { top: entryTop, rel } = splitEntryPath(rawPath, isDir);
     top ??= entryTop;
     if (entryTop !== top)
@@ -517,10 +523,10 @@ function extractTarGz(gz, destDir, limits) {
         continue;
       }
       if (size > limits.maxFileBytes)
-        throw new ArchiveError(`archive file exceeds the per-file cap: ${rawPath}`);
+        throw new ArchiveError(`${TOO_LARGE} ${rawPath} is ${megabytes(size)} MB, over the ${megabytes(limits.maxFileBytes)} MB per-file limit`);
       bytes += size;
       if (bytes > limits.maxUnpackedBytes)
-        throw new ArchiveError("archive exceeds the unpacked size cap");
+        throw new ArchiveError(unpackedCap(limits));
       mkdirSync2(dirname(target), { recursive: true, mode: 493 });
       const executable = (octal(header.subarray(100, 108), "mode") & 73) !== 0;
       writeFileSync(target, data, { flag: "wx", mode: executable ? 493 : 420 });
@@ -563,8 +569,9 @@ async function downloadCapped(url, maxBytes) {
   if (res.status !== 200 || !res.body)
     throw new SourceError(`source download returned HTTP ${res.status}`);
   const declared = Number(res.headers.get("content-length") ?? 0);
-  if (declared > maxBytes)
-    throw new SourceError("source archive exceeds the download size cap");
+  if (declared > maxBytes) {
+    throw new SourceError(`${TOO_LARGE} ${megabytes(declared)} MB compressed, over the ${megabytes(maxBytes)} MB download limit`);
+  }
   const chunks = [];
   let total = 0;
   const reader = res.body.getReader();
@@ -575,7 +582,7 @@ async function downloadCapped(url, maxBytes) {
         break;
       total += value.byteLength;
       if (total > maxBytes)
-        throw new SourceError("source archive exceeds the download size cap");
+        throw new SourceError(`${TOO_LARGE} more than ${megabytes(maxBytes)} MB compressed, over the download limit`);
       chunks.push(value);
     }
   } catch (e) {
