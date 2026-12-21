@@ -12,7 +12,8 @@ for v in OPENCI_DOCKER OPENCI_DOCKER_IMAGE OPENCI_DOCKER_LABEL OPENCI_DOCKER_USE
   [[ -n ${!v:-} ]] || die "missing configuration $v"
 done
 
-status_fd="" block_fd="" tmp_size="" workdir=""
+status_fd="" block_fd="" tmp_size="" workdir="" root_bind=""
+read_only_args=(--read-only)
 env_args=() mount_args=() command=()
 safe_path='^/[A-Za-z0-9._/@+-]+$'
 while (($#)); do
@@ -21,6 +22,18 @@ while (($#)); do
     --block-fd) block_fd=$2; shift 2 ;;
     --unshare-user | --unshare-ipc | --unshare-pid | --unshare-net | --unshare-uts | --unshare-cgroup | --disable-userns | --die-with-parent | --new-session | --clearenv) shift ;;
     --hostname | --proc | --dev | --dir | --remount-ro) shift 2 ;;
+    # Command mode asks for uid/gid 0; the container user stays whatever the wrapper configured, so files the job writes remain removable by the runner.
+    --uid | --gid) [[ $2 == 0 ]] || die "unsupported $1 value"; shift 2 ;;
+    --bind)
+      [[ $2 =~ $safe_path && ($3 == / || $3 =~ $safe_path) ]] || die "unsupported bind path"
+      if [[ $3 == / ]]; then
+        [[ -z $root_bind ]] || die "duplicate root bind"
+        root_bind=$2
+        read_only_args=()
+      else
+        mount_args+=(--mount "type=bind,src=$2,dst=$3")
+      fi
+      shift 3 ;;
     --setenv) env_args+=(--env "$2=$3"); shift 3 ;;
     --ro-bind)
       [[ $2 =~ $safe_path && $3 =~ $safe_path ]] || die "unsupported bind path"
@@ -47,21 +60,30 @@ if [[ -n $block_fd ]]; then
 fi
 
 name="openci-$$-$RANDOM$RANDOM"
+image=$OPENCI_DOCKER_IMAGE
+nofile=1024
+if [[ -n $root_bind ]]; then
+  # The writable root of command mode becomes an image: a container root cannot be a bind mount.
+  image="openci-root:$name"
+  nofile=65536
+  tar --owner="${OPENCI_DOCKER_USER%%:*}" --group="${OPENCI_DOCKER_USER##*:}" --numeric-owner -C "$root_bind" -cf - . | "$OPENCI_DOCKER" import - "$image" >/dev/null || exit 1
+fi
 (
   while kill -0 "$$" 2>/dev/null; do sleep 0.2; done
   "$OPENCI_DOCKER" kill "$name"
 ) </dev/null >/dev/null 2>&1 3>&- &
 
 "$OPENCI_DOCKER" run --rm --pull never --name "$name" --label "$OPENCI_DOCKER_LABEL" \
-  --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --network none "${read_only_args[@]}" --cap-drop ALL --security-opt no-new-privileges \
   --user "$OPENCI_DOCKER_USER" --hostname openci --log-driver none \
   --memory "${OPENCI_MEM_MB}m" --memory-swap "${OPENCI_MEM_MB}m" --cpus "$OPENCI_CPUS" --pids-limit "$OPENCI_PIDS" \
-  --ulimit nofile=1024:1024 --ulimit core=0 --ulimit "fsize=$tmp_size:$tmp_size" \
+  --ulimit "nofile=$nofile:$nofile" --ulimit core=0 --ulimit "fsize=$tmp_size:$tmp_size" \
   --tmpfs "/tmp:rw,nosuid,nodev,exec,mode=1777,size=$tmp_size" \
   "${mount_args[@]}" "${env_args[@]}" --workdir "$workdir" \
-  "$OPENCI_DOCKER_IMAGE" "${command[@]}" </dev/null &
+  "$image" "${command[@]}" </dev/null &
 wait "$!"
 code=$?
+if [[ -n $root_bind ]]; then "$OPENCI_DOCKER" rmi -f "$image" >/dev/null 2>&1; fi
 # 125-127 are Docker's own failures (daemon, create, exec), not the tests' result.
 if ((code >= 125 && code <= 127)); then exit 1; fi
 if [[ -n $status_fd ]]; then printf '{"exit-code": %d}\n' "$code" >&3; fi

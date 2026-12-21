@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Downloads the pinned toolchains and unpacks them as self-contained runtime roots.
-#   usage: provision.sh <dest>        creates <dest>/{bun,go,node,python}
+#   usage: provision.sh <dest>        creates <dest>/{bun,debian,go,node,python}
 # Every archive is verified against the checksum pinned below before it is unpacked. Bun runs the
-# runner itself; Go, Node and Python are only ever executed inside the sandbox.
+# runner itself; Go, Node and Python are only ever executed inside the sandbox, and debian is the root
+# filesystem that commands run in (copied per job, never modified here).
+# The Debian layer is the OCI blob of docker-debian-artifacts bookworm/slim at the pinned commit. The
+# rootfs.tar.xz next to it is not served by raw.githubusercontent.com (404), so the OCI layer is pinned
+# instead; its sha256 is the digest in the image manifest.
 set -euo pipefail
 export LC_ALL=C
 umask 022
@@ -15,6 +19,9 @@ PYTHON_URL='https://github.com/astral-sh/python-build-standalone/releases/downlo
 PYTHON_SUM=sha256:f047c0214cc4e037b2189b0d48be9e499bb51d8342fe981d4584b2e1414f9740
 BUN_URL=https://registry.npmjs.org/@oven/bun-linux-x64/-/bun-linux-x64-1.4.5.tgz
 BUN_SUM=sha512:2165fd0442e8187014b4ca2791e49a35a6705f3464fa80f0e8c93e1c115777728760804d06c20646ea4c64f7203680db2692eeea00098c8a0854f66db75689d6
+
+DEBIAN_URL=https://raw.githubusercontent.com/debuerreotype/docker-debian-artifacts/487d9833dca11a746bb161bf9c7d7277a17c41b3/bookworm/slim/oci/blobs/rootfs.tar.gz
+DEBIAN_SUM=sha256:4f533ded413922a274cb1da49863b31e97ccade8007d1238b7644a7534bc3200
 
 dest=${1:?usage: provision.sh <dest>}
 mkdir -p "$dest/downloads"
@@ -50,6 +57,8 @@ pids+=($!)
 fetch_root node "$NODE_URL" "$NODE_SUM" 1 &
 pids+=($!)
 fetch_root python "$PYTHON_URL" "$PYTHON_SUM" 1 &
+pids+=($!)
+fetch_root debian "$DEBIAN_URL" "$DEBIAN_SUM" 0 &
 pids+=($!)
 for pid in "${pids[@]}"; do wait "$pid"; done
 

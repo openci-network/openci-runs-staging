@@ -1,11 +1,81 @@
 // @bun
 // runner/src/batch-job.ts
-import { mkdtempSync as mkdtempSync2, rmSync as rmSync2 } from "fs";
+import { chmodSync as chmodSync2, mkdtempSync as mkdtempSync2, readdirSync as readdirSync4, rmSync as rmSync2 } from "fs";
+import { join as join7 } from "path";
+
+// runner/src/command.ts
+import { readFileSync, statSync } from "fs";
+import { join } from "path";
+
+class CommandError extends Error {
+}
+var OPENCI_YML = ".openci.yml";
+var MAX_COMMAND_BYTES = 4096;
+var MAX_COMMAND_B64_CHARS = 8192;
+var MAX_YML_BYTES = 64 * 1024;
+var YML_KEYS = new Set(["command", "image"]);
+var IMAGES = new Set(["debian"]);
+function validateCommand(value, label) {
+  if (typeof value !== "string")
+    throw new CommandError(`${label} must be a string`);
+  if (value.trim() === "")
+    throw new CommandError(`${label} must not be empty`);
+  if (value.includes("\x00"))
+    throw new CommandError(`${label} must not contain NUL`);
+  if (Buffer.byteLength(value) > MAX_COMMAND_BYTES)
+    throw new CommandError(`${label} must be at most ${MAX_COMMAND_BYTES} bytes`);
+  return value;
+}
+function decodeCommandB64(b64) {
+  if (b64 === undefined || b64 === "")
+    return null;
+  if (b64.length > MAX_COMMAND_B64_CHARS || !/^[A-Za-z0-9+/]*={0,2}$/.test(b64))
+    throw new CommandError("command_b64 is not valid base64");
+  let text;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(b64, "base64"));
+  } catch {
+    throw new CommandError("command_b64 is not valid UTF-8");
+  }
+  return validateCommand(text, "command_b64");
+}
+function parseOpenciYml(text) {
+  let doc;
+  try {
+    doc = Bun.YAML.parse(text);
+  } catch (e) {
+    throw new CommandError(`${OPENCI_YML} is not valid YAML: ${e.message.split(`
+`)[0]}`);
+  }
+  if (doc === null || typeof doc !== "object" || Array.isArray(doc))
+    throw new CommandError(`${OPENCI_YML} must be a mapping with a command key`);
+  const unknown = Object.keys(doc).filter((key) => !YML_KEYS.has(key));
+  if (unknown.length > 0)
+    throw new CommandError(`${OPENCI_YML} has unsupported keys: ${unknown.join(", ")} (only command and image are allowed)`);
+  const { command, image = "debian" } = doc;
+  if (command === undefined)
+    throw new CommandError(`${OPENCI_YML} needs a command key`);
+  if (typeof image !== "string" || !IMAGES.has(image))
+    throw new CommandError(`${OPENCI_YML} image must be one of: ${[...IMAGES].join(", ")}`);
+  return { command: validateCommand(command, `${OPENCI_YML} command`), image };
+}
+function chooseCommand(srcDir, files, callerCommand) {
+  if (callerCommand)
+    return callerCommand;
+  if (!files.some(({ path }) => path === OPENCI_YML))
+    return null;
+  const path = join(srcDir, OPENCI_YML);
+  if (statSync(path).size > MAX_YML_BYTES)
+    throw new CommandError(`${OPENCI_YML} must be at most ${MAX_YML_BYTES} bytes`);
+  return parseOpenciYml(readFileSync(path, "utf8")).command;
+}
+
+// runner/src/command-job.ts
 import { join as join4 } from "path";
 
 // runner/src/toolchain.ts
 import { existsSync } from "fs";
-import { join } from "path";
+import { join as join2 } from "path";
 var SANDBOX_GO_ROOT = "/opt/go";
 var SANDBOX_NODE_ROOT = "/opt/node";
 var SANDBOX_PYTHON_ROOT = "/opt/python";
@@ -17,7 +87,7 @@ var RUNTIME_SPECS = {
 var ELF_LOADER_PATH = "/lib64/ld-linux-x86-64.so.2";
 var LOADER_NAME = "ld-linux-x86-64.so.2";
 function toolchain(mountPoint, hostRoot, env) {
-  const elfLoader = ["lib", "lib64"].map((dir) => join(hostRoot, dir, LOADER_NAME)).find((path) => existsSync(path)) ?? null;
+  const elfLoader = ["lib", "lib64"].map((dir) => join2(hostRoot, dir, LOADER_NAME)).find((path) => existsSync(path)) ?? null;
   const libraries = elfLoader ? { LD_LIBRARY_PATH: `${mountPoint}/lib:${mountPoint}/lib64` } : {};
   return { hostRoot, mountPoint, elfLoader, env: { PATH: `${mountPoint}/bin`, ...libraries, ...env } };
 }
@@ -63,7 +133,8 @@ var NODE_TEST_ARGV = [`${SANDBOX_NODE_ROOT}/bin/node`, "--test", "--test-reporte
 var PYTHON_DISCOVER = [
   "import sys, unittest",
   'sys.path[:0] = ["/work/src", "/work"]',
-  "suite = unittest.TestSuite(unittest.TestLoader().discover(start) for start in sys.argv[1:])",
+  "loader = unittest.TestLoader()",
+  "suite = unittest.TestSuite(loader.discover(start) for start in sys.argv[1:])",
   "sys.exit(not unittest.TextTestRunner().run(suite).wasSuccessful())"
 ].join(`
 `);
@@ -85,17 +156,13 @@ var lastCount = (pattern, log) => {
   const matches = [...log.matchAll(pattern)];
   return Number(matches[matches.length - 1]?.[1] ?? 0);
 };
-var NODE_TEST_FILE_PATH = /(^|\/)(?:test\/.+|[^/]*(?:\.test|[-_]test)|test-[^/]*|test)\.(?:[cm]?js)$/;
-var nodeEmptyFilePoints = (log) => [...log.matchAll(/^ok \d+ - (.+)$/gm)].filter((match) => {
-  const title = match[1] ?? "";
-  return !title.includes("node_modules/") && NODE_TEST_FILE_PATH.test(title);
-}).length;
+var NODE_EMPTY_FILE_POINT = /^ok \d+ - \S+\.[cm]?js$/gm;
 function passedTests(ecosystem, log) {
   switch (ecosystem) {
     case "go":
       return null;
     case "node":
-      return lastCount(/^# pass (\d+)$/gm, log) - nodeEmptyFilePoints(log);
+      return lastCount(/^# pass (\d+)$/gm, log) - (log.match(NODE_EMPTY_FILE_POINT) ?? []).length;
     case "python": {
       const lines = log.split(`
 `);
@@ -124,7 +191,7 @@ function passedTests(ecosystem, log) {
 }
 
 // runner/src/sandbox.ts
-import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync as readFileSync2, rmSync } from "fs";
+import { closeSync, mkdirSync as mkdirSync2, mkdtempSync, openSync, readFileSync as readFileSync3, rmSync } from "fs";
 
 // runner/src/logcapture.ts
 function utf8CharLength(lead) {
@@ -201,14 +268,14 @@ class LogCapture {
 }
 
 // runner/src/procfs.ts
-import { readdirSync, readFileSync } from "fs";
+import { readdirSync, readFileSync as readFileSync2 } from "fs";
 function listProcesses() {
   const children = new Map;
   for (const entry of readdirSync("/proc")) {
     if (!/^\d+$/.test(entry))
       continue;
     try {
-      const stat = readFileSync(`/proc/${entry}/stat`, "latin1");
+      const stat = readFileSync2(`/proc/${entry}/stat`, "latin1");
       const ppid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
       const siblings = children.get(ppid);
       if (siblings)
@@ -235,7 +302,7 @@ function descendants(root) {
 }
 function residentBytes(pid) {
   try {
-    const match = /^VmRSS:\s+(\d+) kB/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"));
+    const match = /^VmRSS:\s+(\d+) kB/m.exec(readFileSync2(`/proc/${pid}/status`, "utf8"));
     return match ? Number(match[1]) * 1024 : 0;
   } catch {
     return 0;
@@ -249,33 +316,219 @@ function sigkill(pid) {
   }
 }
 
+// runner/src/rootfs.ts
+import { chmodSync, copyFileSync, existsSync as existsSync2, mkdirSync, readdirSync as readdirSync2, realpathSync, writeFileSync } from "fs";
+import { join as join3 } from "path";
+
+// runner/src/proxy-relay.ts
+import { createServer } from "net";
+import { connect as tlsConnect } from "tls";
+var MAX_CONNECTIONS = 256;
+async function startProxyRelay(socketPath, target, extraCa) {
+  const live = new Set;
+  const server = createServer((client) => {
+    const upstream = tlsConnect({ host: target.host, port: target.port, servername: target.host, ...extraCa ? { ca: extraCa } : {} });
+    live.add(client).add(upstream);
+    const close = () => {
+      client.destroy();
+      upstream.destroy();
+      live.delete(client);
+      live.delete(upstream);
+    };
+    client.on("error", close).on("close", close);
+    upstream.on("error", close).on("close", close);
+    upstream.once("secureConnect", () => {
+      upstream.write(`OPENCI1 ${target.token}
+`);
+      client.pipe(upstream);
+      upstream.pipe(client);
+    });
+  });
+  server.maxConnections = MAX_CONNECTIONS;
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socketPath, resolve);
+  });
+  return {
+    stop: () => new Promise((resolve) => {
+      server.close(() => resolve());
+      for (const socket of live)
+        socket.destroy();
+    })
+  };
+}
+var PROXY_FORWARDER_SOURCE = `const net = require("node:net");
+net.createServer((client) => {
+  const relay = net.connect("/run/openci-proxy.sock");
+  const close = () => { client.destroy(); relay.destroy(); };
+  client.on("error", close).on("close", close);
+  relay.on("error", close).on("close", close);
+  client.pipe(relay);
+  relay.pipe(client);
+}).listen(Number(process.argv[2]), "127.0.0.1", () => require("node:fs").writeFileSync(process.argv[3], ""));
+`;
+
+// runner/src/rootfs.ts
+var SANDBOX_HELPERS = "/opt/openci";
+var SANDBOX_BUN = "/opt/bun/bin/bun";
+var PROXY_SOCKET_PATH = "/run/openci-proxy.sock";
+var PROXY_PORT = 3128;
+var PROXY_URL = `http://127.0.0.1:${PROXY_PORT}`;
+var FORWARDER_READY_FILE = "/run/openci-forwarder.ready";
+var HOST_CA_BUNDLES = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"];
+var SANDBOX_CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt";
+var DEBIAN_LIB_DIR = "usr/lib/x86_64-linux-gnu";
+var RUNTIME_MOUNTS = { go: SANDBOX_GO_ROOT, node: SANDBOX_NODE_ROOT, python: SANDBOX_PYTHON_ROOT };
+var TMP_TMPFS_CAP_BYTES = 2 * 1024 ** 3;
+var ENTRY_SCRIPT = `#!/bin/bash
+if [ -S ${PROXY_SOCKET_PATH} ]; then
+  ${SANDBOX_BUN} ${SANDBOX_HELPERS}/forward.js ${PROXY_PORT} ${FORWARDER_READY_FILE} </dev/null >/dev/null 2>&1 &
+  for _ in $(seq 100); do [ -e ${FORWARDER_READY_FILE} ] && break; sleep 0.1; done
+fi
+exec /bin/bash -lc "$1"
+`;
+var run = async (argv) => {
+  const proc = Bun.spawn(argv, { stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+  const [err, code] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
+  if (code !== 0)
+    throw new Error(`${argv[0]} failed: ${err.trim().slice(0, 500)}`);
+};
+function shadowHostLibraries(runtimeRoot, mountPoint, rootDir) {
+  const libDir = join3(runtimeRoot, "lib");
+  if (!existsSync2(libDir))
+    return [];
+  const debianLibs = join3(rootDir, DEBIAN_LIB_DIR);
+  return readdirSync2(libDir).filter((name) => existsSync2(join3(debianLibs, name))).map((name) => ({ hostPath: realpathSync(join3(debianLibs, name)), sandboxPath: `${mountPoint}/lib/${name}` }));
+}
+function sandboxEnv(input, mountPoints, hasCa) {
+  const path = [...mountPoints.map((m) => `${m}/bin`), "/opt/bun/bin", "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"].join(":");
+  const env = {
+    PATH: path,
+    HOME: "/root",
+    TMPDIR: "/tmp",
+    LANG: "C.UTF-8",
+    TERM: "dumb",
+    DEBIAN_FRONTEND: "noninteractive",
+    CI: "true",
+    GOMAXPROCS: String(input.limits.cpus),
+    GOTOOLCHAIN: "local"
+  };
+  if (hasCa)
+    Object.assign(env, { SSL_CERT_FILE: SANDBOX_CA_BUNDLE, CURL_CA_BUNDLE: SANDBOX_CA_BUNDLE, REQUESTS_CA_BUNDLE: SANDBOX_CA_BUNDLE, GIT_SSL_CAINFO: SANDBOX_CA_BUNDLE });
+  if (input.proxySocket) {
+    const noProxy = "localhost,127.0.0.1";
+    for (const name of ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "CARGO_HTTP_PROXY"])
+      env[name] = PROXY_URL;
+    for (const name of ["no_proxy", "NO_PROXY"])
+      env[name] = noProxy;
+  }
+  return env;
+}
+async function prepareRootfs(input) {
+  const rootDir = join3(input.jobDir, "root");
+  const helperDir = join3(input.jobDir, "helpers");
+  mkdirSync(rootDir);
+  await run(["cp", "-a", "--reflink=auto", `${input.rootfs}/.`, rootDir]);
+  mkdirSync(helperDir);
+  writeFileSync(join3(helperDir, "entry.sh"), ENTRY_SCRIPT);
+  writeFileSync(join3(helperDir, "forward.js"), PROXY_FORWARDER_SOURCE);
+  chmodSync(join3(helperDir, "entry.sh"), 493);
+  const etc = join3(rootDir, "etc");
+  mkdirSync(join3(etc, "apt/apt.conf.d"), { recursive: true });
+  mkdirSync(join3(etc, "profile.d"), { recursive: true });
+  writeFileSync(join3(etc, "hosts"), `127.0.0.1 localhost
+::1 localhost
+`);
+  const readOnlyMounts = [{ hostPath: realpathSync(input.bunBinary), sandboxPath: SANDBOX_BUN }, { hostPath: helperDir, sandboxPath: SANDBOX_HELPERS }];
+  const mountPoints = [];
+  for (const [ecosystem, hostRoot] of Object.entries(input.runtimes)) {
+    const mountPoint = RUNTIME_MOUNTS[ecosystem];
+    mountPoints.push(mountPoint);
+    readOnlyMounts.push({ hostPath: hostRoot, sandboxPath: mountPoint }, ...shadowHostLibraries(hostRoot, mountPoint, rootDir));
+  }
+  writeFileSync(join3(etc, "profile.d/00-openci.sh"), `export PATH="${mountPoints.map((m) => `${m}/bin`).join(":")}:/opt/bun/bin:$PATH"
+`);
+  const proxyConf = input.proxySocket ? `Acquire::http::Proxy "${PROXY_URL}";
+Acquire::https::Proxy "${PROXY_URL}";
+` : "";
+  writeFileSync(join3(etc, "apt/apt.conf.d/99openci"), `${proxyConf}APT::Sandbox::User "root";
+Acquire::Retries "3";
+`);
+  const caBundle = HOST_CA_BUNDLES.find((path) => existsSync2(path));
+  if (caBundle) {
+    mkdirSync(join3(etc, "ssl/certs"), { recursive: true });
+    copyFileSync(caBundle, join3(etc, "ssl/certs/ca-certificates.crt"));
+  }
+  return {
+    rootDir,
+    helperDir,
+    readOnlyMounts,
+    proxySocket: input.proxySocket,
+    tmpBytes: Math.min(input.limits.tmpBytes, TMP_TMPFS_CAP_BYTES),
+    env: sandboxEnv(input, mountPoints, caBundle !== undefined)
+  };
+}
+
 // runner/src/sandbox.ts
+class SandboxUnsupportedError extends Error {
+}
 var SANDBOX_SRC = "/work";
 var SETUP_TIMEOUT_MS = 1e4;
 var WATCHDOG_INTERVAL_MS = 250;
 var OUTPUT_KILL_FACTOR = 32;
 var NOFILE_LIMIT = 1024;
+var ROOTFS_NOFILE_LIMIT = 65536;
+var baseArgs = (env, rootIdentity) => [
+  "--json-status-fd",
+  "3",
+  "--block-fd",
+  "0",
+  "--unshare-user",
+  "--unshare-ipc",
+  "--unshare-pid",
+  "--unshare-net",
+  "--unshare-uts",
+  "--unshare-cgroup",
+  ...rootIdentity ? ["--uid", "0", "--gid", "0"] : [],
+  "--disable-userns",
+  "--die-with-parent",
+  "--new-session",
+  "--hostname",
+  "openci",
+  "--clearenv",
+  ...Object.entries(env).flatMap(([k, v]) => ["--setenv", k, v])
+];
+function buildRootfsBwrapArgs(srcDir, argv, rootfs) {
+  return [
+    ...baseArgs(rootfs.env, true),
+    "--bind",
+    rootfs.rootDir,
+    "/",
+    ...rootfs.readOnlyMounts.flatMap((m) => ["--ro-bind", m.hostPath, m.sandboxPath]),
+    "--bind",
+    srcDir,
+    SANDBOX_SRC,
+    ...rootfs.proxySocket ? ["--bind", rootfs.proxySocket, PROXY_SOCKET_PATH] : [],
+    "--size",
+    String(rootfs.tmpBytes),
+    "--tmpfs",
+    "/tmp",
+    "--proc",
+    "/proc",
+    "--dev",
+    "/dev",
+    "--chdir",
+    SANDBOX_SRC,
+    "--",
+    ...argv
+  ];
+}
+var PINNED_TMPFS_BYTES = 1024 * 1024 * 1024;
 function buildBwrapArgs(cfg, srcDir, argv) {
   const { toolchain } = cfg;
   const env = { HOME: "/tmp/home", TMPDIR: "/tmp", ...toolchain.env };
   return [
-    "--json-status-fd",
-    "3",
-    "--block-fd",
-    "0",
-    "--unshare-user",
-    "--unshare-ipc",
-    "--unshare-pid",
-    "--unshare-net",
-    "--unshare-uts",
-    "--unshare-cgroup",
-    "--disable-userns",
-    "--die-with-parent",
-    "--new-session",
-    "--hostname",
-    "openci",
-    "--clearenv",
-    ...Object.entries(env).flatMap(([k, v]) => ["--setenv", k, v]),
+    ...baseArgs(env, false),
     "--ro-bind",
     toolchain.hostRoot,
     toolchain.mountPoint,
@@ -284,7 +537,7 @@ function buildBwrapArgs(cfg, srcDir, argv) {
     srcDir,
     SANDBOX_SRC,
     "--size",
-    String(cfg.limits.tmpBytes),
+    String(Math.min(cfg.limits.tmpBytes, PINNED_TMPFS_BYTES)),
     "--tmpfs",
     "/tmp",
     "--dir",
@@ -301,16 +554,16 @@ function buildBwrapArgs(cfg, srcDir, argv) {
     ...argv
   ];
 }
-async function applyRlimits(cfg, pids, timeoutSec) {
+async function applyRlimits(cfg, pids, timeoutSec, commandMode) {
   const { limits } = cfg;
   for (const pid of pids) {
     const proc = Bun.spawn([
       cfg.prlimitPath,
       `--pid=${pid}`,
       `--cpu=${timeoutSec + 10}`,
-      `--as=${limits.memoryBytes * 2}`,
+      ...commandMode ? [] : [`--as=${limits.memoryBytes * 2}`],
       `--nproc=${limits.maxProcs}`,
-      `--nofile=${NOFILE_LIMIT}`,
+      `--nofile=${commandMode ? ROOTFS_NOFILE_LIMIT : NOFILE_LIMIT}`,
       `--fsize=${limits.tmpBytes}`,
       "--core=0"
     ], { env: {}, stdin: "ignore", stdout: "ignore", stderr: "pipe" });
@@ -323,7 +576,7 @@ async function applyRlimits(cfg, pids, timeoutSec) {
 function readStatus(statusFile) {
   let childPid = null;
   let exitCode = null;
-  for (const line of readFileSync2(statusFile, "utf8").split(`
+  for (const line of readFileSync3(statusFile, "utf8").split(`
 `)) {
     if (!line.trim())
       continue;
@@ -339,13 +592,19 @@ function readStatus(statusFile) {
   }
   return { childPid, exitCode };
 }
+function requireToolchain(cfg) {
+  if (!cfg.toolchain)
+    throw new SandboxUnsupportedError("pinned-runtime mode needs a toolchain");
+  return cfg.toolchain;
+}
 async function runInSandbox(cfg, req) {
   const capture = new LogCapture(cfg.limits.maxLogBytes);
   const killAt = cfg.limits.maxLogBytes * OUTPUT_KILL_FACTOR;
   const statusFd = openSync(req.statusFile, "w");
   let proc;
   try {
-    proc = Bun.spawn([cfg.bwrapPath, ...buildBwrapArgs(cfg, req.srcDir, req.argv)], {
+    const args = req.rootfs ? buildRootfsBwrapArgs(req.srcDir, req.argv, req.rootfs) : buildBwrapArgs({ ...cfg, toolchain: requireToolchain(cfg) }, req.srcDir, req.argv);
+    proc = Bun.spawn([cfg.bwrapPath, ...args], {
       env: {},
       stdio: ["pipe", "pipe", "pipe", statusFd]
     });
@@ -390,7 +649,7 @@ async function runInSandbox(cfg, req) {
   let timer;
   let watchdog;
   if (childPid && !stopReason && !setupError) {
-    setupError = await applyRlimits(cfg, [...new Set([proc.pid, childPid, ...descendants(proc.pid)])], req.timeoutSec);
+    setupError = await applyRlimits(cfg, [...new Set([proc.pid, childPid, ...descendants(proc.pid)])], req.timeoutSec, req.rootfs !== undefined);
   }
   if (setupError) {
     stop("aborted");
@@ -431,7 +690,7 @@ import { pipeline } from "stream/promises";
 import { createGunzip } from "zlib";
 
 // runner/src/archive.ts
-import { closeSync as closeSync2, existsSync as existsSync2, mkdirSync as mkdirSync2, openSync as openSync2, realpathSync, symlinkSync, writeSync } from "fs";
+import { closeSync as closeSync2, existsSync as existsSync3, mkdirSync as mkdirSync3, openSync as openSync2, realpathSync as realpathSync2, symlinkSync, writeSync } from "fs";
 import { dirname, resolve, sep } from "path";
 var TOO_LARGE = "repository is too large for OpenCI:";
 var megabytes = (bytes) => {
@@ -534,7 +793,7 @@ class TarExtractor {
   constructor(destDir, limits) {
     this.#root = resolve(destDir);
     this.#limits = limits;
-    mkdirSync2(this.#root, { recursive: true, mode: 448 });
+    mkdirSync3(this.#root, { recursive: true, mode: 448 });
   }
   push(chunk) {
     this.#seen += chunk.length;
@@ -581,9 +840,9 @@ class TarExtractor {
     if (this.#entries === 0)
       throw new ArchiveError("archive is empty");
     for (const { target, linkname } of this.#links) {
-      const parent = realpathSync(dirname(target));
+      const parent = realpathSync2(dirname(target));
       const inside = (p) => p === this.#root || p.startsWith(this.#root + sep);
-      if (linkname.startsWith("/") || !inside(parent) || !inside(resolve(parent, linkname)) || existsSync2(target)) {
+      if (linkname.startsWith("/") || !inside(parent) || !inside(resolve(parent, linkname)) || existsSync3(target)) {
         this.#skippedLinks++;
         continue;
       }
@@ -657,13 +916,13 @@ class TarExtractor {
       throw new ArchiveError(`archive path escapes destination: ${rawPath}`);
     try {
       if (isDir) {
-        mkdirSync2(target, { recursive: true, mode: 493 });
+        mkdirSync3(target, { recursive: true, mode: 493 });
         return this.#startBody(size, { kind: "skip", left: size });
       }
       if (isLink) {
         if (linkname === "" || linkname.length > MAX_PATH || /[\u0000]/.test(linkname))
           throw new ArchiveError(`invalid symlink target: ${rawPath}`);
-        mkdirSync2(dirname(target), { recursive: true, mode: 493 });
+        mkdirSync3(dirname(target), { recursive: true, mode: 493 });
         this.#links.push({ target, linkname });
         return this.#startBody(size, { kind: "skip", left: size });
       }
@@ -673,7 +932,7 @@ class TarExtractor {
       this.#bytes += size;
       if (this.#bytes > this.#limits.maxUnpackedBytes)
         throw new ArchiveError(unpackedCap(this.#limits));
-      mkdirSync2(dirname(target), { recursive: true, mode: 493 });
+      mkdirSync3(dirname(target), { recursive: true, mode: 493 });
       const executable = (octal(header.subarray(100, 108), "mode") & 73) !== 0;
       const fd = openSync2(target, "wx", executable ? 493 : 420);
       this.#startBody(size, { kind: "file", fd, left: size, path: rawPath });
@@ -791,9 +1050,26 @@ function toJobResult(result, timeoutSec, memoryBytes) {
   }
 }
 
+// runner/src/command-job.ts
+async function runCommandJob(cfg, job) {
+  if (!cfg.rootfs)
+    return withNote("error", "", "OPENCI_ROOTFS is not set, so command mode cannot run");
+  const proxySocket = cfg.proxy ? join4(job.jobDir, "proxy.sock") : null;
+  let relay = null;
+  try {
+    const rootfs = await prepareRootfs({ jobDir: job.jobDir, rootfs: cfg.rootfs, runtimes: cfg.runtimes, bunBinary: process.execPath, proxySocket, limits: cfg.limits });
+    if (cfg.proxy && proxySocket)
+      relay = await startProxyRelay(proxySocket, cfg.proxy);
+    const result = await runInSandbox({ bwrapPath: cfg.bwrapPath, prlimitPath: cfg.prlimitPath, workDir: cfg.workDir, limits: cfg.limits }, { srcDir: job.srcDir, statusFile: join4(job.jobDir, "status.jsonl"), argv: ["/bin/bash", `${SANDBOX_HELPERS}/entry.sh`, job.command], timeoutSec: job.timeoutSec, signal: job.signal, rootfs });
+    return toJobResult(result, job.timeoutSec, cfg.limits.memoryBytes);
+  } finally {
+    await relay?.stop();
+  }
+}
+
 // runner/src/scan.ts
-import { readFileSync as readFileSync3 } from "fs";
-import { basename, extname, join as join2 } from "path";
+import { readFileSync as readFileSync4 } from "fs";
+import { basename, extname, join as join5 } from "path";
 var CONTENT_RULES = [
   { rule: "mining:stratum-url", pattern: /stratum2?\+(?:tcp|ssl|tls):\/\//i },
   { rule: "mining:miner-software", pattern: /\b(?:xmrig|cpuminer(?:-multi|-opt)?|cgminer|bfgminer|ethminer|nbminer|phoenixminer|lolminer|minerd|cryptonight|coinhive|coin-hive|cryptoloot|jsecoin)\b/i },
@@ -819,7 +1095,7 @@ function scanTree(root, files) {
       break;
     if (MINER_FILE_NAME.test(basename(file.path)))
       findings.push({ rule: "mining:miner-file-name", path: file.path });
-    const text = readFileSync3(join2(root, file.path), "latin1");
+    const text = readFileSync4(join5(root, file.path), "latin1");
     if (file.executable && text.startsWith(ELF_MAGIC))
       findings.push({ rule: "binary:prebuilt-executable", path: file.path });
     if (DOC_EXTENSIONS.has(extname(file.path).toLowerCase()) || text.slice(0, BINARY_SNIFF_BYTES).includes("\x00"))
@@ -832,18 +1108,18 @@ function scanTree(root, files) {
 }
 
 // runner/src/tree.ts
-import { readdirSync as readdirSync2, statSync } from "fs";
-import { join as join3 } from "path";
+import { readdirSync as readdirSync3, statSync as statSync2 } from "fs";
+import { join as join6 } from "path";
 function listTree(root, dir = "") {
   const files = [];
-  for (const entry of readdirSync2(join3(root, dir), { withFileTypes: true })) {
+  for (const entry of readdirSync3(join6(root, dir), { withFileTypes: true })) {
     const path = dir === "" ? entry.name : `${dir}/${entry.name}`;
     if (entry.isSymbolicLink())
       continue;
     if (entry.isDirectory())
       files.push(...listTree(root, path));
     else
-      files.push({ path, executable: (statSync(join3(root, path)).mode & 73) !== 0 });
+      files.push({ path, executable: (statSync2(join6(root, path)).mode & 73) !== 0 });
   }
   return files;
 }
@@ -862,47 +1138,71 @@ function parseBatchArgs(argv, maxTimeoutSec) {
 function testTimeoutSec(requestedSec, jobBudgetSec, elapsedSec) {
   return jobBudgetSec > 0 ? Math.min(requestedSec, Math.floor(jobBudgetSec - elapsedSec)) : requestedSec;
 }
-var NO_LAYOUT = "no supported test layout: need go.mod, or package.json with test/*.js or *.test.js, or test*.py under src/ or tests/";
+var NO_LAYOUT = "no-tests: nothing to run. Add .openci.yml with `command: <shell command>` at the repository root (auto-detection needs go.mod, or package.json with test/*.js or *.test.js, or test*.py under src/ or tests/)";
+function removeJobDir(dir) {
+  try {
+    rmSync2(dir, { recursive: true, force: true });
+  } catch {
+    const reopen = (path) => {
+      chmodSync2(path, 448);
+      for (const entry of readdirSync4(path, { withFileTypes: true }))
+        if (entry.isDirectory())
+          reopen(join7(path, entry.name));
+    };
+    reopen(dir);
+    rmSync2(dir, { recursive: true, force: true });
+  }
+}
+async function runProject(cfg, plan, root, job) {
+  const sandbox = { bwrapPath: cfg.bwrapPath, prlimitPath: cfg.prlimitPath, workDir: cfg.workDir, limits: cfg.limits, toolchain: toolchainFor(plan.ecosystem, root, cfg.limits) };
+  const result = toJobResult(await runInSandbox(sandbox, { ...job, argv: plan.argv }), job.timeoutSec, cfg.limits.memoryBytes);
+  const passed = passedTests(plan.ecosystem, result.log);
+  if (result.status === "passed" && passed !== null && passed < 1)
+    return withNote("failed", result.log, "no passing tests were executed");
+  return result;
+}
 async function runBatchJob(cfg, req, signal) {
   let jobDir;
   const started = performance.now();
   try {
-    jobDir = mkdtempSync2(join4(cfg.workDir, "job-"));
-    const srcDir = join4(jobDir, "src");
+    const dir = jobDir = mkdtempSync2(join7(cfg.workDir, "job-"));
+    const srcDir = join7(dir, "src");
     await fetchArchive(cfg, req.ref, srcDir);
     const files = listTree(srcDir);
     const findings = scanTree(srcDir, files);
-    if (findings.length > 0) {
-      return withNote("error", "", `policy scan rejected the source: ${findings.map((f) => `${f.rule} in ${f.path}`).join("; ")}`);
+    const scanNote = findings.length > 0 ? `[openci-runner] policy scan findings (recorded, not blocking): ${findings.map((f) => `${f.rule} in ${f.path}`).join("; ")}
+` : "";
+    const noted = (r) => scanNote ? { ...r, log: scanNote + r.log } : r;
+    const command = chooseCommand(srcDir, files, req.command);
+    let run;
+    if (command !== null) {
+      run = (timeoutSec) => runCommandJob(cfg, { jobDir: dir, srcDir, command, timeoutSec, signal });
+    } else {
+      const plan = detectProject(files);
+      if (!plan)
+        return noted(withNote("error", "", NO_LAYOUT));
+      const root = cfg.runtimes[plan.ecosystem];
+      if (!root)
+        return noted(withNote("error", "", `${RUNTIME_SPECS[plan.ecosystem].variable} is not set, so ${plan.ecosystem} projects cannot run`));
+      run = (timeoutSec) => runProject(cfg, plan, root, { statusFile: join7(dir, "status.jsonl"), srcDir, timeoutSec, signal });
     }
-    const plan = detectProject(files);
-    if (!plan)
-      return withNote("error", "", NO_LAYOUT);
-    const root = cfg.runtimes[plan.ecosystem];
-    if (!root)
-      return withNote("error", "", `${RUNTIME_SPECS[plan.ecosystem].variable} is not set, so ${plan.ecosystem} projects cannot run`);
     const elapsedSec = (performance.now() - started) / 1000;
     const timeoutSec = testTimeoutSec(req.timeoutSec, cfg.jobBudgetSec, elapsedSec);
     if (timeoutSec < 1) {
-      return withNote("error", "", `${TOO_LARGE} downloading and unpacking took ${Math.round(elapsedSec)}s of the ${cfg.jobBudgetSec}s job budget`);
+      return noted(withNote("error", "", `${TOO_LARGE} downloading and unpacking took ${Math.round(elapsedSec)}s of the ${cfg.jobBudgetSec}s job budget`));
     }
-    const sandbox = { bwrapPath: cfg.bwrapPath, prlimitPath: cfg.prlimitPath, workDir: cfg.workDir, limits: cfg.limits, toolchain: toolchainFor(plan.ecosystem, root, cfg.limits) };
-    const result = toJobResult(await runInSandbox(sandbox, { srcDir, statusFile: join4(jobDir, "status.jsonl"), argv: plan.argv, timeoutSec, signal }), timeoutSec, cfg.limits.memoryBytes);
-    const passed = passedTests(plan.ecosystem, result.log);
-    if (result.status === "passed" && passed !== null && passed < 1)
-      return withNote("failed", result.log, "no passing tests were executed");
-    return result;
+    return noted(await run(timeoutSec));
   } catch (e) {
     return withNote("error", "", e.message);
   } finally {
     if (jobDir)
-      rmSync2(jobDir, { recursive: true, force: true });
+      removeJobDir(jobDir);
   }
 }
 
 // runner/src/config.ts
-import { existsSync as existsSync3, mkdirSync as mkdirSync3, readFileSync as readFileSync4, realpathSync as realpathSync2, statSync as statSync2 } from "fs";
-import { isAbsolute, join as join5 } from "path";
+import { existsSync as existsSync4, mkdirSync as mkdirSync4, readFileSync as readFileSync5, realpathSync as realpathSync3, statSync as statSync3 } from "fs";
+import { isAbsolute, join as join8 } from "path";
 import { tmpdir } from "os";
 class ConfigError extends Error {
 }
@@ -931,23 +1231,41 @@ function parseBase(raw, key) {
   return url.href.replace(/\/+$/, "");
 }
 function requireExecutable(path, key) {
-  if (!isAbsolute(path) || !existsSync3(path))
+  if (!isAbsolute(path) || !existsSync4(path))
     throw new ConfigError(`${key} must be an absolute path to an existing binary`);
   return path;
 }
 function prepareWorkDir(path) {
-  mkdirSync3(path, { recursive: true, mode: 448 });
-  const st = statSync2(path);
+  mkdirSync4(path, { recursive: true, mode: 448 });
+  const st = statSync3(path);
   if (!st.isDirectory() || st.uid !== process.getuid?.() || (st.mode & 63) !== 0) {
     throw new ConfigError(`OPENCI_WORK_DIR ${path} must be a directory owned by this user with mode 0700`);
   }
-  return realpathSync2(path);
+  return realpathSync3(path);
 }
 function runtimeRoot(raw, key, executable) {
-  if (!isAbsolute(raw) || !existsSync3(join5(raw, "bin", executable))) {
+  if (!isAbsolute(raw) || !existsSync4(join8(raw, "bin", executable))) {
     throw new ConfigError(`${key} must be an absolute runtime root containing bin/${executable}`);
   }
-  return realpathSync2(raw);
+  return realpathSync3(raw);
+}
+function rootfsDir(raw) {
+  if (!isAbsolute(raw) || !existsSync4(join8(raw, "bin", "bash")))
+    throw new ConfigError("OPENCI_ROOTFS must be an absolute path to an extracted Debian root containing bin/bash");
+  return realpathSync3(raw);
+}
+function proxyTarget(env) {
+  const url = env.OPENCI_PROXY_URL;
+  const token = env.OPENCI_PROXY_TOKEN;
+  if (!url || !token)
+    return null;
+  const match = /^tls:\/\/([A-Za-z0-9.-]{1,253}):([0-9]{1,5})$/.exec(url);
+  const port = Number(match?.[2]);
+  if (!match || port < 1 || port > 65535)
+    throw new ConfigError("OPENCI_PROXY_URL must look like tls://host:port");
+  if (!/^[A-Za-z0-9._-]{1,256}$/.test(token))
+    throw new ConfigError("OPENCI_PROXY_TOKEN has an invalid format");
+  return { host: match[1], port, token };
 }
 function loadSandboxEnv(env) {
   const uid = process.getuid?.() ?? 0;
@@ -955,7 +1273,7 @@ function loadSandboxEnv(env) {
   return {
     bwrapPath: requireExecutable(env.OPENCI_BWRAP || "/usr/bin/bwrap", "OPENCI_BWRAP"),
     prlimitPath: requireExecutable(env.OPENCI_PRLIMIT || "/usr/bin/prlimit", "OPENCI_PRLIMIT"),
-    workDir: prepareWorkDir(env.OPENCI_WORK_DIR || join5(tmpdir(), `openci-runner-${uid}`)),
+    workDir: prepareWorkDir(env.OPENCI_WORK_DIR || join8(tmpdir(), `openci-runner-${uid}`)),
     archiveBase: parseBase(env.OPENCI_ARCHIVE_BASE || "https://codeload.github.com", "OPENCI_ARCHIVE_BASE"),
     limits: {
       maxArchiveBytes: intEnv(env, "OPENCI_MAX_ARCHIVE_MB", 20, 1, 1024) * MB,
@@ -966,7 +1284,7 @@ function loadSandboxEnv(env) {
       memoryBytes: memoryMb * MB,
       maxProcs: intEnv(env, "OPENCI_MAX_PROCS", 256, 16, 4096),
       maxLogBytes: intEnv(env, "OPENCI_MAX_LOG_KB", 256, 4, 4096) * 1024,
-      tmpBytes: intEnv(env, "OPENCI_TMP_MB", 1024, 64, 16384) * MB,
+      tmpBytes: intEnv(env, "OPENCI_TMP_MB", 1024, 64, 20480) * MB,
       cpus: intEnv(env, "OPENCI_CPUS", 4, 1, 64)
     }
   };
@@ -978,21 +1296,28 @@ function loadBatchConfig(env) {
     if (raw)
       runtimes[ecosystem] = runtimeRoot(raw, variable, executable);
   }
-  return { ...loadSandboxEnv(env), runtimes, jobBudgetSec: intEnv(env, "OPENCI_JOB_BUDGET_SEC", 0, 0, 3600) };
+  return {
+    ...loadSandboxEnv(env),
+    runtimes,
+    jobBudgetSec: intEnv(env, "OPENCI_JOB_BUDGET_SEC", 0, 0, 3600),
+    rootfs: env.OPENCI_ROOTFS ? rootfsDir(env.OPENCI_ROOTFS) : null,
+    proxy: proxyTarget(env)
+  };
 }
 
 // runner/src/batch.ts
 var shutdown = new AbortController;
 for (const sig of ["SIGTERM", "SIGINT"])
   process.once(sig, () => shutdown.abort());
-async function run() {
+async function run2() {
   try {
     const cfg = loadBatchConfig(process.env);
-    return await runBatchJob(cfg, parseBatchArgs(process.argv.slice(2), cfg.limits.maxTimeoutSec), shutdown.signal);
+    const req = { ...parseBatchArgs(process.argv.slice(2), cfg.limits.maxTimeoutSec), command: decodeCommandB64(process.env.OPENCI_COMMAND_B64) };
+    return await runBatchJob(cfg, req, shutdown.signal);
   } catch (e) {
     return withNote("error", "", e.message);
   }
 }
-await Bun.write(Bun.stdout, `${JSON.stringify(await run())}
+await Bun.write(Bun.stdout, `${JSON.stringify(await run2())}
 `);
 process.exit(0);

@@ -17,8 +17,18 @@ on:
         required: true
         type: string
       timeout_sec:
-        description: 'Test timeout in seconds, 1..300'
+        description: 'Test timeout in seconds, 1..3600'
         required: true
+        type: string
+      command_b64:
+        description: 'Optional base64 of the shell command to run instead of auto-detected tests'
+        required: false
+        default: ''
+        type: string
+      proxy_token:
+        description: 'Optional short-lived token for registry access through the OpenCI proxy'
+        required: false
+        default: ''
         type: string
 
 permissions:
@@ -32,7 +42,7 @@ jobs:
   openci:
     name: OpenCI
     runs-on: [self-hosted, fishbowl]
-    timeout-minutes: 5
+    timeout-minutes: 61
     steps:
       - name: Fetch pinned scripts
         env:
@@ -59,6 +69,8 @@ jobs:
           OPENCI_SHA: ${{ inputs.sha }}
           OPENCI_RUN_ID: ${{ inputs.run_id }}
           OPENCI_TIMEOUT_SEC: ${{ inputs.timeout_sec }}
+          OPENCI_COMMAND_B64: ${{ inputs.command_b64 }}
+          OPENCI_PROXY_TOKEN: ${{ inputs.proxy_token }}
         run: bash "$RUNNER_TEMP/openci/run.sh"
 
       - name: Clean up
@@ -68,6 +80,7 @@ jobs:
           if command -v docker >/dev/null 2>&1; then
             docker ps -aq --filter "label=$label" 2>/dev/null | xargs -r docker rm -f >/dev/null 2>&1 || true
             docker rmi -f "openci-empty:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >/dev/null 2>&1 || true
+            docker images -q --filter 'reference=openci-root:*' 2>/dev/null | xargs -r docker rmi -f >/dev/null 2>&1 || true
           fi
           chmod -R u+w "$RUNNER_TEMP/openci" 2>/dev/null || true
           rm -rf "$RUNNER_TEMP/openci"
