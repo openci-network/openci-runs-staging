@@ -1,0 +1,54 @@
+name: Build and Deploy
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    branches: [master]
+  schedule:
+    # Weekly build-health check; deploy steps only run on push events,
+    # so this catches library breakage without touching production.
+    - cron: '0 6 * * 1'
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    env:
+      HAS_CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup R
+        uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: 'release'
+          use-public-rspm: true
+
+      - name: Install R packages
+        run: R -e "install.packages(c('ggplot2', 'mgcv'))"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install Python dependencies
+        run: uv sync
+
+      - name: Install Chrome for Kaleido
+        run: uv run kaleido_get_chrome
+
+      - name: Run tests
+        run: uv run pytest tests/ -v
+
+      - name: Execute notebook
+        run: |
+          # Make the current R shared libraries visible to the notebook kernel.
+          r_library_path="$(uv run python -m rpy2.situation LD_LIBRARY_PATH)"
+          export LD_LIBRARY_PATH="${r_library_path}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          uv run jupyter nbconvert --to notebook --execute Examples.ipynb --output Examples.build.ipynb
+
+      - name: Render site
+        run: uv run python render.py Examples.build.ipynb
