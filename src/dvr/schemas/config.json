@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://davinci-resolve-cli/schemas/config.json",
+  "title": "ConfigSchemas",
+  "$defs": {
+    "ShowResult": {
+      "type": "object",
+      "required": ["effective", "sources", "files"],
+      "additionalProperties": false,
+      "properties": {
+        "effective": { "type": "object" },
+        "sources": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "enum": ["cli", "project", "user", "builtin"]
+          }
+        },
+        "files": {
+          "type": "object",
+          "required": ["user", "project"],
+          "additionalProperties": false,
+          "properties": {
+            "user": {
+              "type": "object",
+              "required": ["path", "exists"],
+              "additionalProperties": false,
+              "properties": {
+                "path": { "type": "string" },
+                "exists": { "type": "boolean" }
+              }
+            },
+            "project": {
+              "type": "object",
+              "required": ["path", "exists"],
+              "additionalProperties": false,
+              "properties": {
+                "path": { "type": "string" },
+                "exists": { "type": "boolean" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "InitResult": {
+      "type": "object",
+      "required": ["ok", "path"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": { "type": "boolean" },
+        "path": { "type": "string" },
+        "wrote": { "type": "boolean" }
+      }
+    }
+  }
+}

@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://davinci-resolve-cli/schemas/subtitle.json",
+  "title": "SubtitleSchemas",
+  "$defs": {
+    "Cue": {
+      "type": "object",
+      "required": ["startMs", "endMs", "text"],
+      "additionalProperties": false,
+      "properties": {
+        "index": { "type": ["integer", "null"], "minimum": 1 },
+        "startMs": { "type": "integer", "minimum": 0 },
+        "endMs": { "type": "integer", "minimum": 0 },
+        "text": { "type": "string" }
+      }
+    },
+    "ImportResult": {
+      "type": "object",
+      "required": ["ok", "path", "format", "cuesImported"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": { "type": "boolean" },
+        "path": { "type": "string" },
+        "format": { "type": "string", "enum": ["srt", "vtt"] },
+        "cuesImported": { "type": "integer", "minimum": 0 },
+        "clipId": { "type": ["string", "null"] }
+      }
+    },
+    "ExportResult": {
+      "type": "object",
+      "required": ["ok", "path", "format", "cuesExported"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": { "type": "boolean" },
+        "path": { "type": "string" },
+        "format": { "type": "string", "enum": ["srt", "vtt"] },
+        "cuesExported": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "DryRun": {
+      "type": "object",
+      "required": ["dryRun", "planned"],
+      "additionalProperties": false,
+      "properties": {
+        "dryRun": { "const": true },
+        "planned": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["action"],
+            "additionalProperties": true,
+            "properties": { "action": { "type": "string" } }
+          }
+        }
+      }
+    }
+  }
+}
