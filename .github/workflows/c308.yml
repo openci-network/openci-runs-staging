@@ -1,0 +1,32 @@
+name: c308
+on:
+  push:
+    branches: ['c308/**']
+permissions: {}
+jobs:
+  box:
+    strategy:
+      fail-fast: false
+      matrix:
+        g: [k]
+    runs-on: c308-${{ matrix.g }}
+    timeout-minutes: 58
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - shell: bash
+        env: {G: '${{ matrix.g }}'}
+        run: |
+          set -u; n=0
+          df -Pm / /var/tmp /home 2>/dev/null; nproc; free -m | head -2; id -un
+          export BOX_TIMEOUT=1500 BOX_TMP=$(mktemp -d /var/tmp/c308.XXXX)
+          while read -r g v repo sha job; do
+            [[ $g == "$G" ]] || continue
+            n=$((n+1)); t=$SECONDS; echo "C308RUN $n $v $repo $sha ${job:+job}"
+            bash ./box-run.sh ./$v "$repo" "$sha" "$job" </dev/null >out.txt 2>&1
+            l=$(sed -n 's/^exit .*log //p' out.txt)
+            echo "C308END $n $(head -1 out.txt | cut -c1-12) sec $((SECONDS-t)) reports $(grep -c '^OPENCI_REPORT:' "$l")"
+            echo "C308REP $n $(sed -n 's/^OPENCI_REPORT://p' "$l" | tail -1)"
+            echo "C308LOG $n $(tail -c 60000 "$l" | gzip -9 | base64 -w0)"
+          done < plan.txt
+          rm -rf "$BOX_TMP" 2>/dev/null || true
