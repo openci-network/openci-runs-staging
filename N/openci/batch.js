@@ -183,6 +183,50 @@ var RUST_COMPONENTS = { "cargo-clippy": "clippy", "cargo-fmt": "rustfmt", "clipp
 var COMPONENT_TOOLS = Object.keys(RUST_COMPONENTS);
 var RUST_TOOLS = ["cargo", "rustc", "rustup"];
 var TOOL_LAUNCHERS = [...Object.keys(TOOL_PACKAGES), ...RUST_TOOLS, ...COMPONENT_TOOLS, "zig"];
+var PACKAGE_TOOL_DIR = "/opt/openci/package-tools";
+var PACKAGE_TOOLS = ["chown", "chgrp", "install", "adduser"];
+var PACKAGE_TOOL = `#!/bin/bash -p
+tool=\${0##*/}
+case "$tool" in adduser) real=/usr/sbin/adduser ;; *) real=/usr/bin/$tool ;; esac
+[ -n "\${DPKG_MAINTSCRIPT_NAME-}" ] || exec "$real" "$@"
+exec 3>&1
+fault=$(LC_ALL=C exec -a "$tool" "$real" "$@" 2>&1 >&3 3>&-)
+status=$?
+exec 3>&-
+case "$tool" in
+  adduser) refused='^Stopped: chown [0-9]+:[0-9]+ (/.*): Invalid argument$' ;;
+  *) refused="^$tool: (changing (ownership|group) of|cannot change (ownership|owner and permissions) of|failed to chown) .*: Invalid argument( \\(os error 22\\))?$" ;;
+esac
+passed=$status
+if [ "$status" != 0 ] && [ -n "$fault" ]; then
+  passed=0
+  while IFS= read -r line; do [[ $line =~ $refused ]] || passed=$status; done <<<"$fault"
+fi
+if [ "$status" = 0 ] || [ "$passed" != 0 ]; then
+  [ -z "$fault" ] || printf '%s\\n' "$fault" >&2
+  exit "$status"
+fi
+echo "[openci] note: \${DPKG_MAINTSCRIPT_PACKAGE-a package} \${DPKG_MAINTSCRIPT_NAME}: the owner stays root, as the job has no other user: $tool $*" >&2
+# adduser takes the new user back when it cannot give away the home directory, so it runs again without one.
+if [ "$tool" = adduser ]; then
+  [[ $fault =~ $refused ]] && home=\${BASH_REMATCH[1]}
+  "$real" --no-create-home "$@" && mkdir -p "$home"
+  exit
+fi
+[ "$tool" = install ] || exit 0
+# install stops before it sets the mode, so it runs again without the owner.
+args=()
+while [ $# -gt 0 ]; do
+  if [ "$1" = -- ]; then args+=("$@"); break; fi
+  if [[ $1 =~ ^-([bcCdDpsTvZ]*)[og](.*)$ ]]; then
+    [ -z "\${BASH_REMATCH[1]}" ] || args+=("-\${BASH_REMATCH[1]}")
+    [ -n "\${BASH_REMATCH[2]}" ] || shift
+  elif [ "$1" = --owner ] || [ "$1" = --group ]; then shift
+  elif [[ $1 != --owner=* && $1 != --group=* ]]; then args+=("$1"); fi
+  shift
+done
+exec "$real" "\${args[@]}"
+`;
 var TOOL_LAUNCHER = `#!/bin/bash -p
 ${SHELL_HELPERS}
 ${TOOL_HELPERS}
@@ -5538,6 +5582,9 @@ async function prepareRootfs(input) {
     symlinkSync2(join4("..", basename2(TOOL_DIR), tool), join4(helperDir, basename2(COMPONENT_TOOL_DIR), tool));
   for (const tool of TOOL_LAUNCHERS)
     writeFileSync2(join4(helperDir, basename2(TOOL_DIR), tool), TOOL_LAUNCHER, { mode: 493 });
+  mkdirSync2(join4(helperDir, basename2(PACKAGE_TOOL_DIR)));
+  for (const tool of PACKAGE_TOOLS)
+    writeFileSync2(join4(helperDir, basename2(PACKAGE_TOOL_DIR), tool), PACKAGE_TOOL, { mode: 493 });
   const etc = join4(rootDir, "etc");
   mkdirSync2(join4(etc, "apt/apt.conf.d"), { recursive: true });
   mkdirSync2(join4(etc, "profile.d"), { recursive: true });
@@ -5560,6 +5607,7 @@ Acquire::https::Proxy "${PROXY_URL}";
   writeFileSync2(join4(etc, "apt/apt.conf.d/99openci"), `${proxyConf}APT::Sandbox::User "root";
 Acquire::Retries "3";
 APT::Get::Assume-Yes "true";
+DPkg::Path "${PACKAGE_TOOL_DIR}:/usr/sbin:/usr/bin:/sbin:/bin";
 `);
   const caBundle = HOST_CA_BUNDLES.find((path) => existsSync3(path));
   if (caBundle) {

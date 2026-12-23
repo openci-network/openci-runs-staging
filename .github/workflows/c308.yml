@@ -8,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        g: [k]
+        g: [p]
     runs-on: c308-${{ matrix.g }}
     timeout-minutes: 58
     steps:
