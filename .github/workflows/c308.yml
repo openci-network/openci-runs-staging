@@ -1,0 +1,13 @@
+name: c308
+on:
+  push:
+    branches: ['c308/**']
+permissions: {}
+jobs:
+  box:
+    runs-on: c308-v
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: bash vis.sh
