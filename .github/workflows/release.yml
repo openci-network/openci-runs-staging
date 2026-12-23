@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  # 两种发布共用同一次完整 CI，任一检查失败或被跳过都不能发布。
+  ci:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      full: true
+
+  # fork: Docker publishing is intentionally removed (docker-publish.yml deleted); only binaries are released.
+  binaries:
+    needs: ci
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-binaries.yml
+    secrets:
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+  demo-policy:
+    # fork: the demo needs a stable vMAJOR.MINOR.PATCH tag and GitHub Pages, neither of
+    # which the fork release line (vMAJOR.MINOR.PATCH-N) provides.
+    if: github.repository == 'Willxup/cpa-usage-keeper'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-policy.yml
+
+  # Release 已发布后才部署；Demo 失败不会撤销已发布的 Release。
+  demo:
+    needs: [binaries, demo-policy]
+    if: ${{ github.repository == 'Willxup/cpa-usage-keeper' && !cancelled() && needs.demo-policy.outputs.latest == 'true' && !startsWith(github.ref_name, 'v1.') && !startsWith(github.ref_name, 'v0.') }}
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/demo.yml
+    with:
+      tag: ${{ github.ref_name }}

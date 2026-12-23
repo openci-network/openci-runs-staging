@@ -1,0 +1,239 @@
+name: CI
+
+on:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      full:
+        description: 'Run all checks before publishing a release'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      backend: ${{ (github.event_name == 'workflow_dispatch' || inputs.full) && 'true' || steps.filter.outputs.backend }}
+      frontend: ${{ (github.event_name == 'workflow_dispatch' || inputs.full) && 'true' || steps.filter.outputs.frontend }}
+      container: ${{ (github.event_name == 'workflow_dispatch' || inputs.full) && 'true' || steps.filter.outputs.container }}
+      other: ${{ steps.filter.outputs.other }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 20
+
+      - name: Detect changed paths
+        id: filter
+        # PR 按路径筛选；手动检查和 tag 发布验证不允许跳过任何检查。
+        if: ${{ github.event_name == 'pull_request' && !inputs.full }}
+        uses: dorny/paths-filter@v4
+        with:
+          predicate-quantifier: some-with-excludes
+          filters: |
+            backend:
+              - 'cmd/**'
+              - 'internal/**'
+              - 'go.mod'
+              - 'go.sum'
+              - 'web/static.go'
+              - '.github/workflows/release-binaries.yml'
+              - '.github/workflows/release.yml'
+              - '.github/workflows/ci.yml'
+            frontend:
+              - 'web/**'
+              - 'scripts/demo/**'
+              - '.github/workflows/demo.yml'
+              - '.nvmrc'
+              - 'README.md'
+              - 'README.zh.md'
+              - 'assets/keeper-logo-light.svg'
+              - 'assets/keeper-logo-dark.svg'
+              - '.github/workflows/release.yml'
+              - '.github/workflows/ci.yml'
+            container:
+              - 'Dockerfile'
+              - '.dockerignore'
+              - '.nvmrc'
+              - 'docker-entrypoint.sh'
+              - 'go.mod'
+              - 'go.sum'
+              - 'web/package.json'
+              - 'web/package-lock.json'
+              - 'web/static.go'
+              - '.github/workflows/release.yml'
+              - '.github/workflows/ci.yml'
+            other:
+              # 未识别路径保守执行前后端检查，避免新增目录静默漏测。
+              - '**'
+              - '!cmd/**'
+              - '!internal/**'
+              - '!web/**'
+              - '!scripts/demo/**'
+              - '!.github/workflows/demo.yml'
+              - '!Dockerfile'
+              - '!.dockerignore'
+              - '!.nvmrc'
+              - '!docker-entrypoint.sh'
+              - '!go.mod'
+              - '!go.sum'
+              - '!.github/workflows/release-binaries.yml'
+              - '!.github/workflows/release.yml'
+              - '!.github/workflows/ci.yml'
+              - '!.github/ISSUE_TEMPLATE/**'
+              - '!README.md'
+              - '!README.zh.md'
+              - '!LICENSE'
+              - '!assets/**'
+              - '!docs/**'
+              - '!test/images/**'
+
+  backend:
+    needs: changes
+    if: ${{ needs.changes.outputs.backend == 'true' || needs.changes.outputs.other == 'true' }}
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        runs-on:
+          - ubuntu-24.04
+          - macos-15
+          - windows-2025
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          check-latest: true
+          cache: true
+
+      - name: Set up MSYS2
+        if: ${{ runner.os == 'Windows' }}
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          cache: true
+          path-type: inherit
+          install: mingw-w64-ucrt-x86_64-gcc
+
+      - name: Create dummy dist directory
+        if: ${{ runner.os != 'Windows' }}
+        run: mkdir -p web/dist && touch web/dist/.gitkeep
+
+      - name: Create dummy dist directory
+        if: ${{ runner.os == 'Windows' }}
+        shell: msys2 {0}
+        run: mkdir -p web/dist && touch web/dist/.gitkeep
+
+      - name: Run backend tests
+        if: ${{ runner.os != 'Windows' }}
+        run: go test ./cmd/... ./internal/...
+
+      - name: Run backend tests
+        if: ${{ runner.os == 'Windows' }}
+        shell: msys2 {0}
+        run: go test ./cmd/... ./internal/...
+
+  frontend:
+    needs: changes
+    if: ${{ needs.changes.outputs.frontend == 'true' || needs.changes.outputs.other == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          check-latest: true
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm --prefix ./web ci
+
+      - name: Run frontend tests
+        run: npm --prefix ./web run test
+
+      - name: Run frontend lint
+        run: npm --prefix ./web run lint
+
+      - name: Run frontend typecheck
+        run: npm --prefix ./web run typecheck
+
+      - name: Build frontend
+        run: npm --prefix ./web run build
+
+      - name: Check static demo
+        run: |
+          python3 -m unittest discover -s scripts/demo/test -p '*_test.py'
+          for zone in Asia/Shanghai America/Los_Angeles; do
+            TZ="$zone" npm --prefix ./web run test -- src/demo/test
+          done
+          npm --prefix ./web run build:demo
+          python3 scripts/demo/check.py --production web/dist --demo web/dist-demo
+
+  container:
+    needs: changes
+    if: ${{ needs.changes.outputs.container == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Build Docker image
+        run: |
+          docker build --pull \
+            --build-arg NODE_IMAGE=node:24-alpine3.24 \
+            --build-arg GO_IMAGE=golang:1.26-alpine3.24 \
+            -t cpa-usage-keeper:ci .
+
+  ci-gate:
+    if: ${{ always() }}
+    needs:
+      - changes
+      - backend
+      - frontend
+      - container
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify CI results
+        env:
+          FULL_CHECK: ${{ github.event_name == 'workflow_dispatch' || inputs.full }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          BACKEND_RESULT: ${{ needs.backend.result }}
+          FRONTEND_RESULT: ${{ needs.frontend.result }}
+          CONTAINER_RESULT: ${{ needs.container.result }}
+        run: |
+          if [[ "$CHANGES_RESULT" != "success" ]]; then
+            exit 1
+          fi
+
+          for result in "$BACKEND_RESULT" "$FRONTEND_RESULT" "$CONTAINER_RESULT"; do
+            if [[ "$result" == "success" ]]; then
+              continue
+            fi
+            if [[ "$FULL_CHECK" != "true" && "$result" == "skipped" ]]; then
+              continue
+            fi
+            exit 1
+          done

@@ -1,0 +1,634 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"cpa-usage-keeper/internal/cpa"
+	"cpa-usage-keeper/internal/entities"
+	"cpa-usage-keeper/internal/oidc"
+	"github.com/joho/godotenv"
+	"github.com/sirupsen/logrus"
+)
+
+const (
+	DefaultTimeZone                = "Asia/Shanghai"
+	publicLoginPasswordPlaceholder = "replace-with-your-login-password"
+	RedisQueueBatchSizeDefault     = 10000
+	MetadataSyncIntervalDefault    = 30 * time.Second
+	// ProviderMetadataRefreshIntervalDefault 是八个 provider 配置端点的最小拉取间隔。
+	ProviderMetadataRefreshIntervalDefault = 10 * time.Minute
+	QuotaAutoRefreshIntervalDefault        = 5 * time.Minute
+	QuotaAutoRefreshIntervalMin            = 60 * time.Second
+	QuotaRefreshWorkerLimitDefault         = 10
+	QuotaRefreshWorkerLimitMax             = 100
+)
+
+var (
+	DefaultWorkDir      = filepath.Join(".", "data")
+	DefaultSQLitePath   = filepath.Join(DefaultWorkDir, "app.db")
+	DefaultLogDir       = filepath.Join(DefaultWorkDir, "logs")
+	DefaultBackupDir    = filepath.Join(DefaultWorkDir, "backups")
+	workDirDatabaseName = filepath.Base(DefaultSQLitePath)
+	workDirLogsName     = filepath.Base(DefaultLogDir)
+	workDirBackupsName  = filepath.Base(DefaultBackupDir)
+)
+
+type Config struct {
+	// AppHost 是 Web 服务监听主机；空值保持监听所有可用网络接口的现有行为。
+	AppHost string
+	// AppPort 是 Web 服务监听端口。
+	AppPort string
+	// AppBasePath 是 Web 服务部署子路径，空值表示根路径。
+	AppBasePath string
+	// CPAPublicURL 是浏览器访问 CPA 的公开地址；为空时前端按同源根路径跳转。
+	CPAPublicURL string
+	// TrustedProxyCIDRs 是除本机 loopback 外允许提供客户端转发地址的代理网段。
+	TrustedProxyCIDRs []string
+	// TLSEnabled 控制是否以 HTTPS 模式启动 HTTP 服务。
+	TLSEnabled bool
+	// TLSCertFile 是 HTTPS 证书文件路径。
+	TLSCertFile string
+	// TLSKeyFile 是 HTTPS 私钥文件路径。
+	TLSKeyFile string
+	// CPABaseURL 是 CPA 服务基础地址。
+	CPABaseURL string
+	// CPAManagementKey 是访问 CPA 管理数据的密钥。
+	CPAManagementKey string
+	// CPARequestLogAccessEnabled 控制是否允许通过 Keeper 访问 CPA request log。
+	CPARequestLogAccessEnabled bool
+	// RedisQueueAddr 是 CPA management data stream 的 TCP 地址，空值时按 CPA_BASE_URL 推导。
+	RedisQueueAddr string
+	// RedisQueueTLS 控制是否使用 TLS 连接 Redis 队列。
+	RedisQueueTLS bool
+	// RedisQueueBatchSize 是单次 Redis LPOP 最多拉取的消息数。
+	RedisQueueBatchSize int
+	// RedisQueueIdleInterval 是 Redis 队列为空时的下一次检查间隔。
+	RedisQueueIdleInterval time.Duration
+	// MetadataSyncInterval 是 credentials 和 provider metadata 的固定刷新间隔。
+	MetadataSyncInterval time.Duration
+	// ProviderMetadataRefreshInterval 是 provider 配置端点的最小拉取间隔；0 表示每轮都拉取。
+	ProviderMetadataRefreshInterval time.Duration
+	// QuotaAutoRefreshEnabled 控制是否启动 Credentials 限额自动刷新后台任务。
+	QuotaAutoRefreshEnabled bool
+	// QuotaAutoRefreshInterval 是 Credentials 限额自动刷新的固定调度间隔。
+	QuotaAutoRefreshInterval time.Duration
+	// QuotaRefreshWorkerLimit 是 Credentials 限额刷新队列的最大并发数。
+	QuotaRefreshWorkerLimit int
+	// QuotaUpstreamResponsesEnabled 控制是否缓存并返回限额查询的原始上游响应。
+	QuotaUpstreamResponsesEnabled bool
+	// WorkDir 是应用工作目录，数据库、日志和备份默认从这里派生。
+	WorkDir string
+	// SQLitePath 是 SQLite 数据库文件路径。
+	SQLitePath string
+	// BackupEnabled 控制是否保存 SQLite 数据库备份文件。
+	BackupEnabled bool
+	// BackupDir 是 SQLite 数据库备份目录。
+	BackupDir string
+	// BackupInterval 是两次备份写入之间的最小间隔。
+	BackupInterval time.Duration
+	// BackupRetentionDays 是备份文件保留天数。
+	BackupRetentionDays int
+	// BackupCompress 控制备份完成后是否压缩保存，压缩后备份体积约为未压缩的五分之一。
+	BackupCompress bool
+	// UsageRawRetentionDays 是原始请求总保留天数；0 永久保留，仅清理归档表。
+	UsageRawRetentionDays int
+	// UsageEventsHotRetentionDays 是 usage_events 热表保留的自然日数。
+	UsageEventsHotRetentionDays int
+	// ErrorEventsRetentionDays 是 error_events 保留的自然日数；0 表示不清理。
+	ErrorEventsRetentionDays int
+	// UsageOverviewHourlyRetentionDays 是 usage_overview_hourly_stats 保留的自然日数；0 表示不清理。
+	UsageOverviewHourlyRetentionDays int
+	// RequestTimeout 是访问 CPA HTTP 和 Redis TCP 的超时时间。
+	RequestTimeout time.Duration
+	// TLSSkipVerify 控制是否跳过 CPA HTTPS 和 Redis 队列 TLS 的证书验证。
+	TLSSkipVerify bool
+	// LogLevel 是应用日志级别。
+	LogLevel string
+	// LogFileEnabled 控制是否写入持久化日志文件。
+	LogFileEnabled bool
+	// LogDir 是应用日志文件目录。
+	LogDir string
+	// LogRetentionDays 是日志保留天数，0 表示不自动清理。
+	LogRetentionDays int
+	// AuthEnabled 控制是否启用登录保护。
+	AuthEnabled bool
+	// LoginPassword 是启用登录保护时使用的登录密码。
+	LoginPassword string
+	// AuthSessionTTL 是登录 session 有效时长。
+	AuthSessionTTL   time.Duration
+	OpenRouterAPIKey string
+	// HideAPIKeyPlaintext 控制 API Key 设置接口是否省略明文。
+	HideAPIKeyPlaintext bool
+	// RankingEnabled 控制排行榜入口及自愿参榜后的后台同步。
+	RankingEnabled bool
+	// OIDC 是可选的管理员身份平台登录；配置加载只做本地校验。
+	OIDC oidc.Config
+}
+
+type LoadOptions struct {
+	EnvFile string
+	AppHost string
+}
+
+var executableDir = func() (string, error) {
+	executablePath, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Dir(executablePath), nil
+}
+
+func LoadFromEnv() (*Config, error) {
+	return Load(LoadOptions{})
+}
+
+func (cfg Config) ListenAddress() string {
+	return net.JoinHostPort(cfg.AppHost, cfg.AppPort)
+}
+
+func Load(options LoadOptions) (*Config, error) {
+	envBaseDir, err := loadDotEnv(options)
+	if err != nil {
+		return nil, err
+	}
+	if err := applyProjectTimeZone(); err != nil {
+		return nil, err
+	}
+
+	redisQueueBatchSize, err := getInt("REDIS_QUEUE_BATCH_SIZE", RedisQueueBatchSizeDefault)
+	if err != nil {
+		return nil, err
+	}
+	if redisQueueBatchSize <= 0 {
+		return nil, fmt.Errorf("REDIS_QUEUE_BATCH_SIZE must be positive")
+	}
+	if redisQueueBatchSize > cpa.ManagementUsageQueueMaxBatchSize {
+		return nil, fmt.Errorf("REDIS_QUEUE_BATCH_SIZE must be <= %d", cpa.ManagementUsageQueueMaxBatchSize)
+	}
+
+	redisQueueIdleInterval, err := getDuration("REDIS_QUEUE_IDLE_INTERVAL", time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if redisQueueIdleInterval <= 0 {
+		return nil, fmt.Errorf("REDIS_QUEUE_IDLE_INTERVAL must be positive")
+	}
+
+	providerMetadataRefreshInterval, err := getDuration("PROVIDER_METADATA_REFRESH_INTERVAL", ProviderMetadataRefreshIntervalDefault)
+	if err != nil {
+		return nil, err
+	}
+	if providerMetadataRefreshInterval < 0 {
+		return nil, fmt.Errorf("PROVIDER_METADATA_REFRESH_INTERVAL must not be negative")
+	}
+
+	quotaAutoRefreshEnabled, err := getBool("QUOTA_AUTO_REFRESH_ENABLED", false)
+	if err != nil {
+		return nil, err
+	}
+
+	quotaAutoRefreshInterval, err := getDuration("QUOTA_AUTO_REFRESH_INTERVAL", QuotaAutoRefreshIntervalDefault)
+	if err != nil {
+		return nil, err
+	}
+	if quotaAutoRefreshInterval < QuotaAutoRefreshIntervalMin {
+		return nil, fmt.Errorf("QUOTA_AUTO_REFRESH_INTERVAL must be >= 60s")
+	}
+
+	quotaRefreshWorkerLimit, err := getInt("QUOTA_REFRESH_WORKER_LIMIT", QuotaRefreshWorkerLimitDefault)
+	if err != nil {
+		return nil, err
+	}
+	if quotaRefreshWorkerLimit <= 0 {
+		return nil, fmt.Errorf("QUOTA_REFRESH_WORKER_LIMIT must be positive")
+	}
+	if quotaRefreshWorkerLimit > QuotaRefreshWorkerLimitMax {
+		return nil, fmt.Errorf("QUOTA_REFRESH_WORKER_LIMIT must be <= %d", QuotaRefreshWorkerLimitMax)
+	}
+	quotaUpstreamResponsesEnabled, err := getBool("QUOTA_UPSTREAM_RESPONSES_ENABLED", false)
+	if err != nil {
+		return nil, err
+	}
+
+	requestTimeout, err := getDuration("REQUEST_TIMEOUT", 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+
+	backupEnabled, err := getBool("BACKUP_ENABLED", true)
+	if err != nil {
+		return nil, err
+	}
+
+	backupInterval, err := getDuration("BACKUP_INTERVAL", 24*time.Hour)
+	if err != nil {
+		return nil, err
+	}
+	if backupInterval <= 0 {
+		return nil, fmt.Errorf("BACKUP_INTERVAL must be positive")
+	}
+
+	backupRetentionDays, err := getInt("BACKUP_RETENTION_DAYS", 7)
+	if err != nil {
+		return nil, err
+	}
+	if backupRetentionDays < 0 {
+		return nil, fmt.Errorf("BACKUP_RETENTION_DAYS must be non-negative")
+	}
+	backupCompress, err := getBool("BACKUP_COMPRESS", true)
+	if err != nil {
+		return nil, err
+	}
+	usageEventsHotRetentionDays, err := getInt("USAGE_EVENTS_HOT_RETENTION_DAYS", entities.DefaultUsageEventsHotRetentionDays)
+	if err != nil {
+		return nil, err
+	}
+	if usageEventsHotRetentionDays <= 0 {
+		return nil, fmt.Errorf("USAGE_EVENTS_HOT_RETENTION_DAYS must be positive")
+	}
+	usageRawRetentionDays, err := getInt("USAGE_RAW_RETENTION_DAYS", 0)
+	if err != nil {
+		return nil, err
+	}
+	// 归档表保存的是热表窗口之外的记录，总保留期低于热表窗口时无法删除任何有意义的行。
+	if usageRawRetentionDays != 0 && usageRawRetentionDays < usageEventsHotRetentionDays {
+		logrus.WithFields(logrus.Fields{
+			"usage_raw_retention_days":        usageRawRetentionDays,
+			"usage_events_hot_retention_days": usageEventsHotRetentionDays,
+		}).Warn("USAGE_RAW_RETENTION_DAYS is below the hot retention window; using 0 (archived events retained permanently)")
+		usageRawRetentionDays = 0
+	}
+	errorEventsRetentionDays, err := getInt("ERROR_EVENTS_RETENTION_DAYS", 30)
+	if err != nil {
+		return nil, err
+	}
+	if errorEventsRetentionDays < 0 {
+		return nil, fmt.Errorf("ERROR_EVENTS_RETENTION_DAYS must be non-negative")
+	}
+	usageOverviewHourlyRetentionDays, err := getInt("USAGE_OVERVIEW_HOURLY_RETENTION_DAYS", 90)
+	if err != nil {
+		return nil, err
+	}
+	if usageOverviewHourlyRetentionDays < 0 {
+		return nil, fmt.Errorf("USAGE_OVERVIEW_HOURLY_RETENTION_DAYS must be non-negative")
+	}
+	logFileEnabled, err := getBool("LOG_FILE_ENABLED", true)
+	if err != nil {
+		return nil, err
+	}
+	logRetentionDays, err := getInt("LOG_RETENTION_DAYS", 7)
+	if err != nil {
+		return nil, err
+	}
+	if logRetentionDays < 0 {
+		return nil, fmt.Errorf("LOG_RETENTION_DAYS must be non-negative")
+	}
+
+	authSessionTTL, err := getDuration("AUTH_SESSION_TTL", 7*24*time.Hour)
+	if err != nil {
+		return nil, err
+	}
+	if authSessionTTL <= 0 {
+		return nil, fmt.Errorf("AUTH_SESSION_TTL must be positive")
+	}
+
+	rankingEnabled, err := getBool("RANKING_ENABLED", true)
+	if err != nil {
+		return nil, err
+	}
+	authEnabledValue := strings.TrimSpace(os.Getenv("AUTH_ENABLED"))
+	authEnabled, err := getBool("AUTH_ENABLED", true)
+	if err != nil {
+		return nil, err
+	}
+	hideAPIKeyPlaintext, err := getBool("HIDE_API_KEY_PLAINTEXT", false)
+	if err != nil {
+		return nil, err
+	}
+	trustedProxyCIDRs, err := getCIDRs("TRUSTED_PROXY_CIDRS")
+	if err != nil {
+		return nil, err
+	}
+	tlsEnabled, err := getBool("TLS_ENABLED", false)
+	if err != nil {
+		return nil, err
+	}
+
+	tlsSkipVerify, err := getBool("TLS_SKIP_VERIFY", false)
+	if err != nil {
+		return nil, err
+	}
+
+	redisQueueTLS, err := getBool("REDIS_QUEUE_TLS", false)
+	if err != nil {
+		return nil, err
+	}
+	cpaRequestLogAccessEnabled, err := getBool("CPA_REQUEST_LOG_ACCESS_ENABLED", false)
+	if err != nil {
+		return nil, err
+	}
+
+	appBasePath, err := normalizeBasePath(strings.TrimSpace(os.Getenv("APP_BASE_PATH")))
+	if err != nil {
+		return nil, fmt.Errorf("APP_BASE_PATH is invalid: %w", err)
+	}
+	if strings.TrimSpace(os.Getenv("AUTH_OIDC_ALLOWED_USERS")) != "" {
+		return nil, fmt.Errorf("AUTH_OIDC_ALLOWED_USERS is no longer supported; migrate exact subjects to AUTH_OIDC_ALLOWED_SUBJECTS (JSON string array) or manage access at the identity provider before removing the old setting")
+	}
+	oidcEnabled, err := getBool("AUTH_OIDC_ENABLED", false)
+	if err != nil {
+		return nil, err
+	}
+	oidcPromptLogin, err := getBool("AUTH_OIDC_PROMPT_LOGIN", true)
+	if err != nil {
+		return nil, err
+	}
+	oidcSubjects, err := oidc.ParseAllowedSubjects(os.Getenv("AUTH_OIDC_ALLOWED_SUBJECTS"))
+	if err != nil {
+		return nil, err
+	}
+	oidcConfig := oidc.Config{
+		Enabled: oidcEnabled, PromptLogin: oidcPromptLogin, Issuer: strings.TrimSpace(os.Getenv("AUTH_OIDC_ISSUER")),
+		ClientID: strings.TrimSpace(os.Getenv("AUTH_OIDC_CLIENT_ID")), ClientSecret: strings.TrimSpace(os.Getenv("AUTH_OIDC_CLIENT_SECRET")),
+		RedirectURL: strings.TrimSpace(os.Getenv("AUTH_OIDC_REDIRECT_URL")), AllowedSubjects: oidcSubjects,
+	}
+	if err := oidcConfig.Validate(appBasePath, authEnabled); err != nil {
+		return nil, err
+	}
+
+	workDir := getString("WORK_DIR", DefaultWorkDir)
+
+	cfg := &Config{
+		AppHost:                          strings.TrimSpace(os.Getenv("APP_HOST")),
+		AppPort:                          getString("APP_PORT", "8080"),
+		AppBasePath:                      appBasePath,
+		CPAPublicURL:                     strings.TrimSpace(os.Getenv("CPA_PUBLIC_URL")),
+		TrustedProxyCIDRs:                trustedProxyCIDRs,
+		TLSEnabled:                       tlsEnabled,
+		TLSCertFile:                      strings.TrimSpace(os.Getenv("TLS_CERT_FILE")),
+		TLSKeyFile:                       strings.TrimSpace(os.Getenv("TLS_KEY_FILE")),
+		CPABaseURL:                       strings.TrimSpace(os.Getenv("CPA_BASE_URL")),
+		CPAManagementKey:                 strings.TrimSpace(os.Getenv("CPA_MANAGEMENT_KEY")),
+		CPARequestLogAccessEnabled:       cpaRequestLogAccessEnabled,
+		RedisQueueAddr:                   strings.TrimSpace(os.Getenv("REDIS_QUEUE_ADDR")),
+		RedisQueueTLS:                    redisQueueTLS,
+		RedisQueueBatchSize:              redisQueueBatchSize,
+		RedisQueueIdleInterval:           redisQueueIdleInterval,
+		MetadataSyncInterval:             MetadataSyncIntervalDefault,
+		ProviderMetadataRefreshInterval:  providerMetadataRefreshInterval,
+		QuotaAutoRefreshEnabled:          quotaAutoRefreshEnabled,
+		QuotaAutoRefreshInterval:         quotaAutoRefreshInterval,
+		QuotaRefreshWorkerLimit:          quotaRefreshWorkerLimit,
+		QuotaUpstreamResponsesEnabled:    quotaUpstreamResponsesEnabled,
+		WorkDir:                          workDir,
+		SQLitePath:                       filepath.Join(workDir, workDirDatabaseName),
+		BackupEnabled:                    backupEnabled,
+		BackupDir:                        filepath.Join(workDir, workDirBackupsName),
+		BackupInterval:                   backupInterval,
+		BackupRetentionDays:              backupRetentionDays,
+		BackupCompress:                   backupCompress,
+		UsageRawRetentionDays:            usageRawRetentionDays,
+		UsageEventsHotRetentionDays:      usageEventsHotRetentionDays,
+		ErrorEventsRetentionDays:         errorEventsRetentionDays,
+		UsageOverviewHourlyRetentionDays: usageOverviewHourlyRetentionDays,
+		RequestTimeout:                   requestTimeout,
+		TLSSkipVerify:                    tlsSkipVerify,
+		LogLevel:                         getString("LOG_LEVEL", "info"),
+		LogFileEnabled:                   logFileEnabled,
+		LogDir:                           filepath.Join(workDir, workDirLogsName),
+		LogRetentionDays:                 logRetentionDays,
+		AuthEnabled:                      authEnabled,
+		RankingEnabled:                   rankingEnabled,
+		LoginPassword:                    strings.TrimSpace(os.Getenv("LOGIN_PASSWORD")),
+		AuthSessionTTL:                   authSessionTTL,
+		OpenRouterAPIKey:                 strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")),
+		HideAPIKeyPlaintext:              hideAPIKeyPlaintext,
+		OIDC:                             oidcConfig,
+	}
+	if appHost := strings.TrimSpace(options.AppHost); appHost != "" {
+		cfg.AppHost = appHost
+	}
+	if cfg.CPABaseURL == "" {
+		return nil, fmt.Errorf("CPA_BASE_URL is required")
+	}
+	if cfg.CPAManagementKey == "" {
+		return nil, fmt.Errorf("CPA_MANAGEMENT_KEY is required")
+	}
+	if cfg.AuthEnabled {
+		if cfg.LoginPassword == "" && authEnabledValue == "" {
+			return nil, fmt.Errorf("AUTH_ENABLED is not set, so authentication defaults to true; LOGIN_PASSWORD is required")
+		}
+		if cfg.LoginPassword == "" {
+			return nil, fmt.Errorf("LOGIN_PASSWORD is required when AUTH_ENABLED is true")
+		}
+		if cfg.LoginPassword == publicLoginPasswordPlaceholder {
+			return nil, fmt.Errorf("LOGIN_PASSWORD must not use the public example value %q", publicLoginPasswordPlaceholder)
+		}
+	}
+	if cfg.TLSEnabled {
+		if cfg.TLSCertFile == "" {
+			return nil, fmt.Errorf("TLS_CERT_FILE is required when TLS_ENABLED is true")
+		}
+		if cfg.TLSKeyFile == "" {
+			return nil, fmt.Errorf("TLS_KEY_FILE is required when TLS_ENABLED is true")
+		}
+	}
+	if cfg.OIDC.Enabled {
+		issuer, _ := oidc.ParseEndpoint(cfg.OIDC.Issuer)
+		callback, _ := oidc.ParseEndpoint(cfg.OIDC.RedirectURL)
+		if issuer.Scheme == "http" || callback.Scheme == "http" {
+			logrus.Warn("OIDC is configured with HTTP; identity traffic or Keeper cookies may be sent without transport encryption; HTTPS is recommended")
+		}
+	}
+	cfg.resolveRelativePaths(envBaseDir)
+
+	return cfg, nil
+}
+
+func applyProjectTimeZone() error {
+	zoneName := strings.TrimSpace(os.Getenv("TZ"))
+	if zoneName == "" {
+		zoneName = DefaultTimeZone
+		if err := os.Setenv("TZ", zoneName); err != nil {
+			return fmt.Errorf("set default TZ: %w", err)
+		}
+	}
+	location, err := time.LoadLocation(zoneName)
+	if err != nil {
+		return fmt.Errorf("TZ is invalid: %w", err)
+	}
+	time.Local = location
+	return nil
+}
+
+func loadDotEnv(options LoadOptions) (string, error) {
+	if strings.TrimSpace(options.EnvFile) != "" {
+		return loadDotEnvFile(options.EnvFile, true)
+	}
+
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("get working directory: %w", err)
+	}
+	if loaded, err := loadOptionalDotEnv(filepath.Join(cwd, ".env")); err != nil || loaded {
+		if loaded {
+			return cwd, err
+		}
+		return "", err
+	}
+
+	exeDir, err := executableDir()
+	if err != nil {
+		return "", fmt.Errorf("get executable directory: %w", err)
+	}
+	loaded, err := loadOptionalDotEnv(filepath.Join(exeDir, ".env"))
+	if loaded {
+		return exeDir, err
+	}
+	return "", err
+}
+
+func loadOptionalDotEnv(path string) (bool, error) {
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("stat .env: %w", err)
+	}
+	if err := godotenv.Overload(path); err != nil {
+		return false, fmt.Errorf("load .env: %w", err)
+	}
+	return true, nil
+}
+
+func loadDotEnvFile(path string, required bool) (string, error) {
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) && !required {
+			return "", nil
+		}
+		return "", fmt.Errorf("stat env file: %w", err)
+	}
+	if err := godotenv.Overload(path); err != nil {
+		return "", fmt.Errorf("load env file: %w", err)
+	}
+	absolutePath, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve env file path: %w", err)
+	}
+	return filepath.Dir(absolutePath), nil
+}
+
+func (cfg *Config) resolveRelativePaths(baseDir string) {
+	if baseDir == "" {
+		return
+	}
+	cfg.WorkDir = resolveRelativePath(baseDir, cfg.WorkDir)
+	cfg.SQLitePath = resolveRelativePath(baseDir, cfg.SQLitePath)
+	cfg.LogDir = resolveRelativePath(baseDir, cfg.LogDir)
+	cfg.BackupDir = resolveRelativePath(baseDir, cfg.BackupDir)
+	cfg.TLSCertFile = resolveRelativePath(baseDir, cfg.TLSCertFile)
+	cfg.TLSKeyFile = resolveRelativePath(baseDir, cfg.TLSKeyFile)
+}
+
+func resolveRelativePath(baseDir, value string) string {
+	if value == "" || filepath.IsAbs(value) {
+		return value
+	}
+	return filepath.Join(baseDir, value)
+}
+
+func normalizeBasePath(value string) (string, error) {
+	if value == "" || value == "/" {
+		return "", nil
+	}
+	if !strings.HasPrefix(value, "/") {
+		return "", fmt.Errorf("must start with '/'")
+	}
+
+	normalized := path.Clean(value)
+	if normalized == "." || normalized == "/" {
+		return "", nil
+	}
+	if !strings.HasPrefix(normalized, "/") {
+		normalized = "/" + normalized
+	}
+	return normalized, nil
+}
+
+func getString(key, fallback string) string {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return fallback
+	}
+	return value
+}
+
+func getCIDRs(key string) ([]string, error) {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return nil, nil
+	}
+
+	parts := strings.Split(value, ",")
+	result := make([]string, 0, len(parts))
+	for _, part := range parts {
+		candidate := strings.TrimSpace(part)
+		if candidate == "" {
+			return nil, fmt.Errorf("%s must contain non-empty CIDR values", key)
+		}
+		_, network, err := net.ParseCIDR(candidate)
+		if err != nil {
+			return nil, fmt.Errorf("%s contains invalid CIDR %q: %w", key, candidate, err)
+		}
+		ones, _ := network.Mask.Size()
+		if ones == 0 {
+			return nil, fmt.Errorf("%s must not trust every address via %q", key, candidate)
+		}
+		result = append(result, network.String())
+	}
+	return result, nil
+}
+
+func getDuration(key string, fallback time.Duration) (time.Duration, error) {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return fallback, nil
+	}
+	duration, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a valid duration: %w", key, err)
+	}
+	return duration, nil
+}
+
+func getBool(key string, fallback bool) (bool, error) {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, fmt.Errorf("%s must be a valid bool: %w", key, err)
+	}
+	return parsed, nil
+}
+
+func getInt(key string, fallback int) (int, error) {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a valid integer: %w", key, err)
+	}
+	return parsed, nil
+}

@@ -1,0 +1,214 @@
+.body {
+  display: grid;
+  gap: 14px;
+  container: pricing-sync / inline-size;
+  color: var(--text-primary);
+}
+
+.toolbar,
+.selection,
+.actions,
+.draftHeader,
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.sourceField {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.sourceLabel {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.sourceSelect {
+  font-size: 13px;
+  width: calc(10ch + 64px);
+  min-width: 0;
+  flex: 0 0 auto;
+}
+
+.sourceSelectTrigger {
+  font-size: 13px;
+}
+
+.note,
+.unit,
+.match,
+.unmatched,
+.selection {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.note {
+  margin: 0;
+  padding: 0;
+  line-height: 1.5;
+}
+
+.unit {
+  margin: 0;
+}
+
+.emptyState {
+  padding: 24px 0;
+  text-align: center;
+}
+
+.selection {
+  margin: 4px 0 0;
+}
+
+.draftList {
+  display: grid;
+  gap: 10px;
+}
+
+.draft {
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--border-color);
+  border-radius: 20px;
+  background: var(--bg-secondary);
+}
+
+.draftHeader strong {
+  overflow-wrap: anywhere;
+}
+
+.checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.checkbox input {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  accent-color: var(--primary-color);
+}
+
+.status {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.match {
+  margin: 8px 0 12px;
+  overflow-wrap: anywhere;
+}
+
+.priceGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.tieredPriceGrid {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+.priceField {
+  display: grid;
+  align-content: start;
+  gap: 5px;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.priceLabel {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+// 统一分层同步行标题最小高度，避免带徽标的缓存写入列把同行输入框下推。
+.tieredPriceGrid .priceLabel {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  min-height: 20px;
+}
+
+.tieredPriceGrid .priceLabel > span {
+  min-width: 0;
+}
+
+.syncInvalid {
+  animation: syncInvalid 200ms ease;
+}
+
+.priceField small {
+  overflow-wrap: anywhere;
+}
+
+.unmatched {
+  padding: 8px 0 0;
+  border-top: 1px solid var(--border-color);
+}
+
+.unmatched summary {
+  cursor: pointer;
+}
+
+.unmatched p {
+  margin: 9px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.footer {
+  justify-content: space-between;
+}
+
+@keyframes syncInvalid {
+  0%, 100% { transform: translateX(0); }
+  35% { transform: translateX(-3px); }
+  70% { transform: translateX(3px); }
+}
+
+@container pricing-sync (max-width: 720px) {
+  .tieredPriceGrid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+@container pricing-sync (max-width: 599px) {
+  .priceGrid,
+  .tieredPriceGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@container pricing-sync (max-width: 399px) {
+  // 来源与拉取仍在同一行；标签在上方，避免挤压下拉控件。
+  .toolbar { align-items: flex-end; flex-wrap: nowrap; gap: 8px; }
+  .sourceField { display: grid; flex: 0 1 auto; min-width: 0; }
+
+  .fetchButton { flex-shrink: 0; }
+  .draft { padding: 10px; }
+  .priceGrid { gap: 10px 8px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .syncInvalid { animation: none; }
+}
+
+.toolbar { justify-content: flex-start; }
+@media (pointer: coarse) {
+  .actionButton { min-height: var(--keeper-touch-target-min); }
+}

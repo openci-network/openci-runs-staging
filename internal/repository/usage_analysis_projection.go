@@ -1,0 +1,89 @@
+package repository
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+
+	"cpa-usage-keeper/internal/entities"
+	"cpa-usage-keeper/internal/repository/dto"
+	"cpa-usage-keeper/internal/timeutil"
+
+	"gorm.io/gorm"
+)
+
+// analysisOverviewStatProjection 同时承接 hourly 与 daily 聚合表的 Analysis 窄投影。
+type analysisOverviewStatProjection struct {
+	InstanceID           string
+	BucketStart          time.Time
+	APIGroupKey          string
+	Model                string
+	AuthIndex            string
+	RequestCount         int64
+	InputTokens          int64
+	OutputTokens         int64
+	ReasoningTokens      int64
+	CacheReadTokens      int64
+	CacheCreationTokens  int64
+	TotalTokens          int64
+	SpeedTPSSum          float64
+	SpeedSampleCount     int64
+	CostUSD              *float64
+	UnavailableCostCount *int64
+}
+
+// Analysis 仅投影图表、构成和身份需要的旧计数／Token 字段，以及已存费用和端到端速度列。
+const analysisOverviewProjectionColumns = "bucket_start, api_group_key, model, auth_index, request_count, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_creation_tokens, total_tokens, cost_usd, unavailable_cost_count, speed_tps_sum, speed_sample_count"
+
+// analysisOverviewProjectionColumnsFor qualifies the fork instance_id because the API-key join also has that column.
+func analysisOverviewProjectionColumnsFor(table string) string {
+	return table + ".instance_id AS instance_id, " + analysisOverviewProjectionColumns
+}
+
+// loadAnalysisOverviewHourlyStatsWithFilter reads complete hourly rollups for every API group key, matching Overview totals.
+// It must not join cpa_api_keys: usage whose group key is not a registered key (for example replica events grouped by provider name) would otherwise be dropped.
+func loadAnalysisOverviewHourlyStatsWithFilter(db *gorm.DB, filter dto.UsageQueryFilter, start, end time.Time) ([]analysisOverviewStatProjection, error) {
+	query := db.Model(&entities.UsageOverviewHourlyStat{})
+	return loadAnalysisOverviewStatProjection(query, filter, start, end, "hourly", "usage_overview_hourly_stats")
+}
+
+// loadAnalysisOverviewDailyStatsWithFilter reads natural-day rollups for every API group key (no cpa_api_keys join); cost comes from the daily rollup.
+func loadAnalysisOverviewDailyStatsWithFilter(db *gorm.DB, filter dto.UsageQueryFilter, start, end time.Time) ([]analysisOverviewStatProjection, error) {
+	query := db.Model(&entities.UsageOverviewDailyStat{})
+	return loadAnalysisOverviewStatProjection(query, filter, start, end, "daily", "usage_overview_daily_stats")
+}
+
+// loadAnalysisOverviewStatProjection 保留原时间／Key筛选，并拒绝未回填或非法金额。
+func loadAnalysisOverviewStatProjection(query *gorm.DB, filter dto.UsageQueryFilter, start, end time.Time, grain, table string) ([]analysisOverviewStatProjection, error) {
+	rows := make([]analysisOverviewStatProjection, 0)
+	buckets := overviewBucketRead(start, end, grain)
+	query = buckets.query(query).Select(analysisOverviewProjectionColumnsFor(table)).Order("bucket_start asc")
+	if instanceID := strings.TrimSpace(filter.InstanceID); instanceID != "" {
+		query = query.Where(table+".instance_id = ?", instanceID)
+	}
+	if apiGroupKey := strings.TrimSpace(filter.APIGroupKey); apiGroupKey != "" {
+		query = query.Where("api_group_key = ?", apiGroupKey)
+	}
+	if len(filter.ExcludedAPIGroupKeys) > 0 {
+		query = query.Where("api_group_key NOT IN ?", filter.ExcludedAPIGroupKeys)
+	}
+	query = applyUsageAuthIndexScope(query, filter)
+	if err := query.Find(&rows).Error; err != nil {
+		return nil, fmt.Errorf("load usage overview %s stats: %w", grain, err)
+	}
+	for _, row := range rows {
+		if row.CostUSD == nil || row.UnavailableCostCount == nil {
+			return nil, fmt.Errorf("analysis %s bucket %s has unbackfilled cost", grain, timeutil.FormatStorageTime(row.BucketStart))
+		}
+		if math.IsNaN(*row.CostUSD) || math.IsInf(*row.CostUSD, 0) {
+			return nil, fmt.Errorf("analysis %s bucket %s has non-finite cost", grain, timeutil.FormatStorageTime(row.BucketStart))
+		}
+	}
+	for index := range rows {
+		rows[index].BucketStart = buckets.displayStart(rows[index].BucketStart)
+	}
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].BucketStart.Before(rows[j].BucketStart) })
+	return rows, nil
+}

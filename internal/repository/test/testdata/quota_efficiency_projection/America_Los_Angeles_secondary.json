@@ -1,0 +1,151 @@
+{
+  "GeneratedAt": "2026-08-21T05:00:00-07:00",
+  "RangeStart": "2026-07-22T05:00:00-07:00",
+  "Windows": [
+    {
+      "WindowRole": "primary",
+      "WindowKind": "weekly",
+      "WindowSeconds": 604800,
+      "HasCurrentCycle": true,
+      "LastObservedAt": "2026-08-21T04:00:00.345678912-07:00"
+    },
+    {
+      "WindowRole": "secondary",
+      "WindowKind": null,
+      "WindowSeconds": 36000,
+      "HasCurrentCycle": true,
+      "LastObservedAt": "2026-08-21T04:00:00.345678912-07:00"
+    }
+  ],
+  "SelectedWindow": {
+    "WindowRole": "secondary",
+    "WindowKind": null,
+    "WindowSeconds": 36000,
+    "HasCurrentCycle": true,
+    "LastObservedAt": "2026-08-21T04:00:00.345678912-07:00"
+  },
+  "Cycles": [
+    {
+      "ID": 6,
+      "SubscriptionPlan": {
+        "plan": null,
+        "automatic": null,
+        "overridden": false,
+        "mixed": false
+      },
+      "Status": "current",
+      "WindowSeconds": 36000,
+      "WindowStartedAt": "2026-08-20T20:00:00.000000019-07:00",
+      "ResetAt": "2026-08-21T06:00:00.000000019-07:00",
+      "EffectiveStartedAt": "2026-08-20T20:00:00.000000019-07:00",
+      "EffectiveEndedAt": "2026-08-21T06:00:00.000000019-07:00",
+      "FirstObservedAt": "2026-08-21T03:00:00.234567891-07:00",
+      "LastObservedAt": "2026-08-21T04:00:00.345678912-07:00",
+      "FirstRemainingPercent": 100,
+      "LastRemainingPercent": 99,
+      "ObservationCount": 6,
+      "UsageReady": true,
+      "Usage": {
+        "Requests": 4,
+        "SuccessfulRequests": 2,
+        "FailedRequests": 2,
+        "InputTokens": 209,
+        "OutputTokens": 133,
+        "ReasoningTokens": 57,
+        "CacheReadTokens": 95,
+        "CacheCreationTokens": 38,
+        "TotalTokens": 2626,
+        "TotalCostUSD": 0.8125,
+        "CostAvailable": false
+      },
+      "Transitions": [
+        {
+          "FromRemainingPercent": 100,
+          "ToRemainingPercent": 99,
+          "PercentagePoints": 1,
+          "IsDirect": true,
+          "IntervalStartedAt": "2026-08-21T03:00:00.234567891-07:00",
+          "IntervalEndedAt": "2026-08-21T04:00:00.345678912-07:00",
+          "UsageReady": true,
+          "Usage": {
+            "Requests": 2,
+            "SuccessfulRequests": 1,
+            "FailedRequests": 1,
+            "InputTokens": 88,
+            "OutputTokens": 56,
+            "ReasoningTokens": 24,
+            "CacheReadTokens": 40,
+            "CacheCreationTokens": 16,
+            "TotalTokens": 1515,
+            "TotalCostUSD": 0.46875,
+            "CostAvailable": false
+          },
+          "TokensPerPoint": 1515,
+          "CostPerPoint": 0.46875,
+          "CostPerPointAvailable": false
+        }
+      ]
+    },
+    {
+      "ID": 4,
+      "SubscriptionPlan": {
+        "plan": null,
+        "automatic": null,
+        "overridden": false,
+        "mixed": false
+      },
+      "Status": "completed",
+      "WindowSeconds": 36000,
+      "WindowStartedAt": "2026-08-20T09:00:00.000000017-07:00",
+      "ResetAt": "2026-08-20T19:00:00.000000017-07:00",
+      "EffectiveStartedAt": "2026-08-20T09:00:00.000000017-07:00",
+      "EffectiveEndedAt": "2026-08-20T19:00:00.000000017-07:00",
+      "FirstObservedAt": "2026-08-20T09:01:00.123456789-07:00",
+      "LastObservedAt": "2026-08-20T11:00:00.123456789-07:00",
+      "FirstRemainingPercent": 100,
+      "LastRemainingPercent": 99,
+      "ObservationCount": 6,
+      "UsageReady": true,
+      "Usage": {
+        "Requests": 3,
+        "SuccessfulRequests": 2,
+        "FailedRequests": 1,
+        "InputTokens": 55,
+        "OutputTokens": 35,
+        "ReasoningTokens": 15,
+        "CacheReadTokens": 25,
+        "CacheCreationTokens": 10,
+        "TotalTokens": 606,
+        "TotalCostUSD": 0.1875,
+        "CostAvailable": false
+      },
+      "Transitions": [
+        {
+          "FromRemainingPercent": 100,
+          "ToRemainingPercent": 99,
+          "PercentagePoints": 1,
+          "IsDirect": true,
+          "IntervalStartedAt": "2026-08-20T09:01:00.123456789-07:00",
+          "IntervalEndedAt": "2026-08-20T11:00:00.123456789-07:00",
+          "UsageReady": true,
+          "Usage": {
+            "Requests": 1,
+            "SuccessfulRequests": 0,
+            "FailedRequests": 1,
+            "InputTokens": 22,
+            "OutputTokens": 14,
+            "ReasoningTokens": 6,
+            "CacheReadTokens": 10,
+            "CacheCreationTokens": 4,
+            "TotalTokens": 202,
+            "TotalCostUSD": 0.0625,
+            "CostAvailable": false
+          },
+          "TokensPerPoint": 202,
+          "CostPerPoint": 0.0625,
+          "CostPerPointAvailable": false
+        }
+      ]
+    }
+  ]
+}

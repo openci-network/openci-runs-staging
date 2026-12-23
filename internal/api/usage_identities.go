@@ -1,0 +1,523 @@
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"cpa-usage-keeper/internal/entities"
+	"cpa-usage-keeper/internal/helper"
+	"cpa-usage-keeper/internal/quota"
+	"cpa-usage-keeper/internal/service"
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+)
+
+const maxUsageIdentityAliasLength = 50
+
+type usageIdentitiesResponse struct {
+	Identities []usageIdentityResponse `json:"identities"`
+}
+
+type usageIdentitiesPageResponse struct {
+	Identities     []usageIdentityResponse  `json:"identities"`
+	TotalCount     int64                    `json:"total_count"`
+	Page           int                      `json:"page"`
+	PageSize       int                      `json:"page_size"`
+	TotalPages     int                      `json:"total_pages"`
+	TypeCounts     []usageIdentityTypeCount `json:"type_counts"`
+	ProviderCounts []usageIdentityTypeCount `json:"provider_counts"`
+}
+
+type usageIdentityTypeCount struct {
+	Type  string `json:"type"`
+	Count int64  `json:"count"`
+}
+
+type usageIdentityPeriodStats struct {
+	TotalRequests   int64 `json:"total_requests"`
+	SuccessCount    int64 `json:"success_count"`
+	FailureCount    int64 `json:"failure_count"`
+	InputTokens     int64 `json:"input_tokens"`
+	CacheReadTokens int64 `json:"cache_read_tokens"`
+	TotalTokens     int64 `json:"total_tokens"`
+}
+
+type usageIdentityResponse struct {
+	ID                         string                         `json:"id"`
+	InstanceID                 string                         `json:"instance_id"`
+	Name                       string                         `json:"name"`
+	Alias                      *string                        `json:"alias"`
+	DisplayName                string                         `json:"displayName"`
+	AuthType                   entities.UsageIdentityAuthType `json:"auth_type"`
+	AuthTypeName               string                         `json:"auth_type_name"`
+	Identity                   string                         `json:"identity"`
+	Type                       string                         `json:"type"`
+	Provider                   string                         `json:"provider"`
+	Prefix                     string                         `json:"prefix"`
+	FileName                   *string                        `json:"file_name,omitempty"`
+	FilePath                   *string                        `json:"file_path,omitempty"`
+	Priority                   *int                           `json:"priority,omitempty"`
+	Disabled                   bool                           `json:"disabled"`
+	Note                       *string                        `json:"note,omitempty"`
+	SIWCBindSupported          *bool                          `json:"siwc_bind_supported"`
+	SIWCBound                  *bool                          `json:"siwc_bound"`
+	UseSIWC                    *bool                          `json:"use_siwc"`
+	SIWCStatus                 *string                        `json:"siwc_status"`
+	SIWCExpiresAt              *time.Time                     `json:"siwc_expires_at"`
+	PluginQuotaSupported       *bool                          `json:"plugin_quota_supported,omitempty"`
+	Subscription               *quota.SubscriptionInfo        `json:"subscription,omitempty"`
+	ActiveStart                *time.Time                     `json:"active_start,omitempty"`
+	ActiveUntil                *time.Time                     `json:"active_until,omitempty"`
+	SubscriptionBilling        *subscriptionBillingResponse   `json:"subscription_billing"`
+	TotalRequests              int64                          `json:"total_requests"`
+	SuccessCount               int64                          `json:"success_count"`
+	FailureCount               int64                          `json:"failure_count"`
+	InputTokens                int64                          `json:"input_tokens"`
+	OutputTokens               int64                          `json:"output_tokens"`
+	ReasoningTokens            int64                          `json:"reasoning_tokens"`
+	CacheReadTokens            int64                          `json:"cache_read_tokens"`
+	TotalTokens                int64                          `json:"total_tokens"`
+	LastAggregatedUsageEventID string                         `json:"last_aggregated_usage_event_id"`
+	FirstUsedAt                *time.Time                     `json:"first_used_at,omitempty"`
+	LastUsedAt                 *time.Time                     `json:"last_used_at,omitempty"`
+	StatsUpdatedAt             *time.Time                     `json:"stats_updated_at,omitempty"`
+	StatsResetAt               *time.Time                     `json:"stats_reset_at,omitempty"`
+	PeriodStats                usageIdentityPeriodStats       `json:"period_stats"`
+	IsDeleted                  bool                           `json:"is_deleted"`
+	CreatedAt                  time.Time                      `json:"created_at"`
+	UpdatedAt                  time.Time                      `json:"updated_at"`
+	DeletedAt                  *time.Time                     `json:"deleted_at,omitempty"`
+	CredentialHealth           *usageCredentialHealthResponse `json:"credential_health,omitempty"`
+}
+
+// subscriptionBillingResponse 是认证文件本地维护的订阅计费信息；本期开始和提醒时间点由服务端派生。
+type subscriptionBillingResponse struct {
+	AutoRenew          bool       `json:"auto_renew"`
+	Interval           string     `json:"interval"`
+	IntervalCount      int        `json:"interval_count"`
+	CurrentPeriodStart time.Time  `json:"current_period_start"`
+	CurrentPeriodEnd   time.Time  `json:"current_period_end"`
+	RemindAt           time.Time  `json:"remind_at"`
+	UrgentAt           time.Time  `json:"urgent_at"`
+	LastRenewedAt      *time.Time `json:"last_renewed_at"`
+	LastRenewedBy      *string    `json:"last_renewed_by"`
+}
+
+type usageCredentialHealthResponse struct {
+	WindowSeconds int64     `json:"window_seconds"`
+	BucketSeconds int64     `json:"bucket_seconds"`
+	WindowStart   time.Time `json:"window_start"`
+	WindowEnd     time.Time `json:"window_end"`
+	TotalSuccess  int64     `json:"total_success"`
+	TotalFailure  int64     `json:"total_failure"`
+	SuccessRate   float64   `json:"success_rate"`
+	// 窗口内 canonical token 合计；前端用与终身缓存率相同的公式派生百分比。
+	InputTokens     int64                         `json:"input_tokens"`
+	CacheReadTokens int64                         `json:"cache_read_tokens"`
+	Buckets         []usageCredentialHealthBucket `json:"buckets"`
+}
+
+type usageCredentialHealthBucket struct {
+	StartTime time.Time `json:"start_time"`
+	EndTime   time.Time `json:"end_time"`
+	Success   int64     `json:"success"`
+	Failure   int64     `json:"failure"`
+	Rate      float64   `json:"rate"`
+}
+
+func registerUsageIdentityRoutes(router gin.IRoutes, usageIdentityProvider service.UsageIdentityProvider) {
+	registerUsageIdentityModelsRoute(router, usageIdentityProvider)
+	registerUsageIdentitySubscriptionBillingRoutes(router, usageIdentityProvider)
+	clock := subscriptionBillingClock(usageIdentityProvider)
+	router.GET("/usage/identities/:id", func(c *gin.Context) {
+		reader, ok := usageIdentityProvider.(service.UsageIdentityReader)
+		if !ok {
+			c.JSON(http.StatusNotImplemented, gin.H{"error": "usage identity detail is not configured"})
+			return
+		}
+		id, err := strconv.ParseInt(strings.TrimSpace(c.Param("id")), 10, 64)
+		if err != nil || id <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid usage identity id"})
+			return
+		}
+		detail, err := reader.GetUsageIdentity(c.Request.Context(), id)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				c.JSON(http.StatusNotFound, gin.H{"error": "usage identity not found"})
+				return
+			}
+			writeInternalError(c, "get usage identity failed", err)
+			return
+		}
+		c.JSON(http.StatusOK, mapUsageIdentityResponseWithHealth(detail.Identity, &detail.CredentialHealth, clock()))
+	})
+	router.POST("/usage/identities/:id/stats/reset", func(c *gin.Context) {
+		resetter, ok := usageIdentityProvider.(service.UsageIdentityStatsResetter)
+		if !ok {
+			c.JSON(http.StatusNotImplemented, gin.H{"error": "usage identity stats reset is not configured"})
+			return
+		}
+		id, err := strconv.ParseInt(strings.TrimSpace(c.Param("id")), 10, 64)
+		if err != nil || id <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid usage identity id"})
+			return
+		}
+		row, err := resetter.ResetUsageIdentityStats(c.Request.Context(), id)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				c.JSON(http.StatusNotFound, gin.H{"error": "usage identity not found"})
+				return
+			}
+			writeInternalError(c, "reset usage identity stats failed", err)
+			return
+		}
+		c.JSON(http.StatusOK, mapUsageIdentityResponse(row, clock()))
+	})
+	router.GET("/usage/identities/page", func(c *gin.Context) {
+		if usageIdentityProvider == nil {
+			c.JSON(http.StatusOK, usageIdentitiesPageResponse{Identities: []usageIdentityResponse{}, Page: 1, PageSize: 10, TypeCounts: []usageIdentityTypeCount{}, ProviderCounts: []usageIdentityTypeCount{}})
+			return
+		}
+
+		// 分页接口专供 Credentials 分区使用，按 auth_type 在服务端过滤后再分页。
+		request, ok := parseUsageIdentitiesPageRequest(c)
+		if !ok {
+			return
+		}
+		result, err := usageIdentityProvider.ListActiveUsageIdentitiesPage(c.Request.Context(), request)
+		if err != nil {
+			writeInternalError(c, "list active usage identities page failed", err)
+			return
+		}
+
+		// 复用统一响应映射，保证分页接口和旧列表接口的字段/脱敏规则一致。
+		response := make([]usageIdentityResponse, 0, len(result.Items))
+		now := clock()
+		for index, item := range result.Items {
+			var health *service.UsageCredentialHealthSnapshot
+			if index < len(result.CredentialHealth) {
+				health = &result.CredentialHealth[index]
+			}
+			response = append(response, mapUsageIdentityResponseWithHealth(item, health, now))
+		}
+		typeCounts := make([]usageIdentityTypeCount, 0, len(result.TypeCounts))
+		for _, item := range result.TypeCounts {
+			typeCounts = append(typeCounts, usageIdentityTypeCount{Type: item.Type, Count: item.Count})
+		}
+		providerCounts := make([]usageIdentityTypeCount, 0, len(result.ProviderCounts))
+		for _, item := range result.ProviderCounts {
+			providerCounts = append(providerCounts, usageIdentityTypeCount{Type: item.Type, Count: item.Count})
+		}
+		c.JSON(http.StatusOK, usageIdentitiesPageResponse{
+			ProviderCounts: providerCounts,
+			Identities:     response,
+			TotalCount:     result.Total,
+			Page:           request.Page,
+			PageSize:       request.PageSize,
+			TotalPages:     totalPages(result.Total, request.PageSize),
+			TypeCounts:     typeCounts,
+		})
+	})
+
+	router.GET("/usage/identities", func(c *gin.Context) {
+		if usageIdentityProvider == nil {
+			c.JSON(http.StatusOK, usageIdentitiesResponse{Identities: []usageIdentityResponse{}})
+			return
+		}
+
+		items, err := usageIdentityProvider.ListActiveUsageIdentities(contextWithRequestInstanceFilter(c.Request.Context(), c))
+		if err != nil {
+			writeInternalError(c, "list active usage identities failed", err)
+			return
+		}
+
+		response := make([]usageIdentityResponse, 0, len(items))
+		now := clock()
+		for _, item := range items {
+			response = append(response, mapUsageIdentityResponse(item, now))
+		}
+		c.JSON(http.StatusOK, usageIdentitiesResponse{Identities: response})
+	})
+
+	router.PATCH("/usage/identities/:id", func(c *gin.Context) {
+		if usageIdentityProvider == nil {
+			c.JSON(http.StatusNotImplemented, gin.H{"error": "usage identity provider is not configured"})
+			return
+		}
+		id, err := strconv.ParseInt(strings.TrimSpace(c.Param("id")), 10, 64)
+		if err != nil || id <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid usage identity id"})
+			return
+		}
+		alias, ok := parseUpdateUsageIdentityAliasRequest(c)
+		if !ok {
+			return
+		}
+		row, err := usageIdentityProvider.UpdateUsageIdentityAlias(c.Request.Context(), id, alias)
+		if err != nil {
+			if errors.Is(err, service.ErrInvalidID) {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid usage identity id"})
+				return
+			}
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				c.JSON(http.StatusNotFound, gin.H{"error": "usage identity not found"})
+				return
+			}
+			writeInternalError(c, "update usage identity alias failed", err)
+			return
+		}
+		c.JSON(http.StatusOK, mapUsageIdentityResponse(row, clock()))
+	})
+}
+
+func parseUsageIdentitiesPageRequest(c *gin.Context) (service.ListUsageIdentitiesRequest, bool) {
+	// page/page_size 做宽松兜底，auth_type 做严格校验，避免前端分区拿到混合数据。
+	page := positiveQueryInt(c, "page", 1)
+	pageSize := positiveQueryInt(c, "page_size", 10)
+	request := service.ListUsageIdentitiesRequest{InstanceID: instanceFilterFromGin(c).InstanceID, Page: page, PageSize: pageSize, Sort: c.Query("sort"), Types: cleanUsageIdentityTypeFilters(c.QueryArray("type")), Providers: cleanUsageProviderFilters(c.QueryArray("provider"))}
+	if rawActiveOnly := c.Query("active_only"); rawActiveOnly != "" {
+		activeOnly, err := strconv.ParseBool(rawActiveOnly)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "active_only must be true or false"})
+			return service.ListUsageIdentitiesRequest{}, false
+		}
+		request.ActiveOnly = &activeOnly
+	}
+	if rawAuthType := c.Query("auth_type"); rawAuthType != "" {
+		value, err := strconv.Atoi(rawAuthType)
+		if err != nil || (value != int(entities.UsageIdentityAuthTypeCredential) && value != int(entities.UsageIdentityAuthTypeAIProvider)) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "auth_type must be 1 or 2"})
+			return service.ListUsageIdentitiesRequest{}, false
+		}
+		authType := entities.UsageIdentityAuthType(value)
+		request.AuthType = &authType
+	}
+	return request, true
+}
+
+func cleanUsageIdentityTypeFilters(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	types := make([]string, 0, len(values))
+	for _, value := range values {
+		if value == "" {
+			continue
+		}
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		types = append(types, value)
+	}
+	return types
+}
+
+func positiveQueryInt(c *gin.Context, key string, fallback int) int {
+	value, err := strconv.Atoi(c.Query(key))
+	if err != nil || value <= 0 {
+		return fallback
+	}
+	return value
+}
+
+func totalPages(total int64, pageSize int) int {
+	if total <= 0 || pageSize <= 0 {
+		return 0
+	}
+	return int((total + int64(pageSize) - 1) / int64(pageSize))
+}
+
+// subscriptionBillingClock 返回响应里顺延自动续订所用的时钟；服务提供时钟时与写入共用，测试固定时间后两边一致。
+func subscriptionBillingClock(provider service.UsageIdentityProvider) func() time.Time {
+	if clock, ok := provider.(service.SubscriptionBillingClock); ok {
+		return clock.SubscriptionBillingNow
+	}
+	return time.Now
+}
+
+func mapUsageIdentityResponse(item entities.UsageIdentity, now time.Time) usageIdentityResponse {
+	return mapUsageIdentityResponseWithHealth(item, nil, now)
+}
+
+func mapUsageIdentityResponseWithHealth(item entities.UsageIdentity, health *service.UsageCredentialHealthSnapshot, now time.Time) usageIdentityResponse {
+	// AI Provider identity 是稳定 auth-index；响应不直接发布原始 LookupKey，OpenAI Compatibility 仅按 Issue #281 在 displayName 中保留脱敏 Key 片段。
+	var fileName *string
+	var filePath *string
+	if item.AuthType == entities.UsageIdentityAuthTypeCredential {
+		fileName = item.FileName
+		filePath = item.FilePath
+	}
+
+	disabled := false
+	if item.Disabled != nil {
+		disabled = *item.Disabled
+	}
+
+	return usageIdentityResponse{
+		ID:                         strconv.FormatInt(item.ID, 10),
+		InstanceID:                 item.InstanceID,
+		Name:                       item.Name,
+		Alias:                      item.Alias,
+		DisplayName:                helper.UsageIdentityDisplayName(item),
+		AuthType:                   item.AuthType,
+		AuthTypeName:               item.AuthTypeName,
+		Identity:                   item.Identity,
+		Type:                       item.Type,
+		Provider:                   item.Provider,
+		Prefix:                     item.Prefix,
+		FileName:                   fileName,
+		FilePath:                   filePath,
+		Priority:                   item.Priority,
+		Disabled:                   disabled,
+		Note:                       item.Note,
+		SIWCBindSupported:          item.SIWCBindSupported,
+		SIWCBound:                  item.SIWCBound,
+		UseSIWC:                    item.UseSIWC,
+		SIWCStatus:                 item.SIWCStatus,
+		SIWCExpiresAt:              item.SIWCExpiresAt,
+		PluginQuotaSupported:       quota.PluginQuotaSupported(item),
+		Subscription:               quota.ResolveIdentitySubscription(item),
+		ActiveStart:                item.ActiveStart,
+		ActiveUntil:                item.ActiveUntil,
+		SubscriptionBilling:        mapUsageIdentitySubscriptionBilling(item, now),
+		TotalRequests:              item.TotalRequests,
+		SuccessCount:               item.SuccessCount,
+		FailureCount:               item.FailureCount,
+		InputTokens:                item.InputTokens,
+		OutputTokens:               item.OutputTokens,
+		ReasoningTokens:            item.ReasoningTokens,
+		CacheReadTokens:            item.CacheReadTokens,
+		TotalTokens:                item.TotalTokens,
+		LastAggregatedUsageEventID: strconv.FormatInt(item.LastAggregatedUsageEventID, 10),
+		FirstUsedAt:                item.FirstUsedAt,
+		LastUsedAt:                 item.LastUsedAt,
+		StatsUpdatedAt:             item.StatsUpdatedAt,
+		StatsResetAt:               item.StatsResetAt,
+		PeriodStats: usageIdentityPeriodStats{
+			TotalRequests:   item.TotalRequests - item.ResetTotalRequests,
+			SuccessCount:    item.SuccessCount - item.ResetSuccessCount,
+			FailureCount:    item.FailureCount - item.ResetFailureCount,
+			InputTokens:     item.InputTokens - item.ResetInputTokens,
+			CacheReadTokens: item.CacheReadTokens - item.ResetCacheReadTokens,
+			TotalTokens:     item.TotalTokens - item.ResetTotalTokens,
+		},
+		IsDeleted:        item.IsDeleted,
+		CreatedAt:        item.CreatedAt,
+		UpdatedAt:        item.UpdatedAt,
+		DeletedAt:        item.DeletedAt,
+		CredentialHealth: mapUsageCredentialHealthResponse(health),
+	}
+}
+
+func mapUsageIdentitySubscriptionBilling(item entities.UsageIdentity, now time.Time) *subscriptionBillingResponse {
+	billing, ok := service.SubscriptionBillingOf(item)
+	if !ok {
+		return nil
+	}
+	// 自动续订只在按到期时间排序前落库顺延；其余读取路径在响应里即时顺延，保证展示一致。
+	billing, _ = service.RollForwardSubscriptionBilling(billing, now)
+	windows := service.SubscriptionBillingWindowsOf(billing)
+	response := &subscriptionBillingResponse{
+		AutoRenew:          billing.AutoRenew,
+		Interval:           string(billing.Interval),
+		IntervalCount:      billing.IntervalCount,
+		CurrentPeriodStart: windows.PeriodStart,
+		CurrentPeriodEnd:   billing.PeriodEnd,
+		RemindAt:           windows.RemindAt,
+		UrgentAt:           windows.UrgentAt,
+		LastRenewedAt:      billing.LastRenewedAt,
+	}
+	if billing.LastRenewedBy != nil {
+		renewedBy := string(*billing.LastRenewedBy)
+		response.LastRenewedBy = &renewedBy
+	}
+	return response
+}
+
+func validateUsageIdentityAlias(value string) error {
+	if utf8.RuneCountInString(value) > maxUsageIdentityAliasLength {
+		return errors.New("alias is too long")
+	}
+	for _, r := range value {
+		if unicode.IsControl(r) || isDisallowedUsageIdentityAliasFormatRune(r) {
+			return errors.New("alias cannot contain control or invisible formatting characters")
+		}
+	}
+	return nil
+}
+
+func parseUpdateUsageIdentityAliasRequest(c *gin.Context) (string, bool) {
+	var payload map[string]json.RawMessage
+	if err := c.ShouldBindJSON(&payload); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return "", false
+	}
+	rawAlias, ok := payload["alias"]
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "alias is required"})
+		return "", false
+	}
+	if bytes.Equal(bytes.TrimSpace(rawAlias), []byte("null")) {
+		return "", true
+	}
+	var alias string
+	if err := json.Unmarshal(rawAlias, &alias); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "alias must be a string or null"})
+		return "", false
+	}
+	alias = strings.TrimSpace(alias)
+	if err := validateUsageIdentityAlias(alias); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return "", false
+	}
+	return alias, true
+}
+
+func isDisallowedUsageIdentityAliasFormatRune(r rune) bool {
+	switch {
+	case r == '\u061c' || r == '\u180e' || r == '\u200b' || r == '\u200c' || r == '\u2060' || r == '\ufeff':
+		return true
+	case r == '\u200e' || r == '\u200f':
+		return true
+	case r >= '\u202a' && r <= '\u202e':
+		return true
+	case r >= '\u2066' && r <= '\u2069':
+		return true
+	default:
+		return false
+	}
+}
+
+func mapUsageCredentialHealthResponse(snapshot *service.UsageCredentialHealthSnapshot) *usageCredentialHealthResponse {
+	if snapshot == nil {
+		return nil
+	}
+	buckets := make([]usageCredentialHealthBucket, 0, len(snapshot.Buckets))
+	for _, bucket := range snapshot.Buckets {
+		buckets = append(buckets, usageCredentialHealthBucket{
+			StartTime: bucket.StartTime,
+			EndTime:   bucket.EndTime,
+			Success:   bucket.Success,
+			Failure:   bucket.Failure,
+			Rate:      bucket.Rate,
+		})
+	}
+	return &usageCredentialHealthResponse{
+		WindowSeconds:   snapshot.WindowSeconds,
+		BucketSeconds:   snapshot.BucketSeconds,
+		WindowStart:     snapshot.WindowStart,
+		WindowEnd:       snapshot.WindowEnd,
+		TotalSuccess:    snapshot.TotalSuccess,
+		TotalFailure:    snapshot.TotalFailure,
+		SuccessRate:     snapshot.SuccessRate,
+		InputTokens:     snapshot.InputTokens,
+		CacheReadTokens: snapshot.CacheReadTokens,
+		Buckets:         buckets,
+	}
+}

@@ -1,0 +1,2284 @@
+package repository
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+
+	"cpa-usage-keeper/internal/entities"
+	"cpa-usage-keeper/internal/helper"
+	"cpa-usage-keeper/internal/pricing"
+	"cpa-usage-keeper/internal/repository/dto"
+	"cpa-usage-keeper/internal/timeutil"
+	"gorm.io/gorm"
+	"gorm.io/plugin/dbresolver"
+)
+
+// usageEventProjectionColumns 限制 usage_events 查询列，避免 Overview 和列表页把 RawJSON 等大字段读入内存。
+const usageEventProjectionColumns = "id, instance_id, api_group_key, provider, auth_type, request_id, client_ip, x_forwarded_for, user_agent, model, model_alias, response_model, reasoning_effort, service_tier, effective_service_tier, response_service_tier, executor_type, endpoint, timestamp, source, auth_index, failed, status_code, stream, latency_ms, ttft_ms, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_creation_tokens, total_tokens, cost_usd, cost_available"
+
+// usageEventExportProjectionColumns 仅在导出流补齐追踪字段和缓存写入分桶，列表与实时查询保持窄列投影。
+const usageEventExportProjectionColumns = usageEventProjectionColumns + ", execution_id, session_id, parent_session_id, cache_creation_short_tokens, cache_creation_long_tokens"
+
+// usageOverviewBoundaryEventProjectionColumns 只包含非 Custom Overview 边界卡片计算需要的字段。
+const usageOverviewBoundaryEventProjectionColumns = "id, api_group_key, model, model_alias, timestamp, failed, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_creation_tokens, total_tokens, cost_usd, cost_available"
+
+// usageOverviewRealtimeEventProjectionColumns 保持 Realtime 的散点与身份字段完整。
+const usageOverviewRealtimeEventProjectionColumns = "id, instance_id, api_group_key, provider, auth_type, model, model_alias, timestamp, source, auth_index, failed, generate, latency_ms, ttft_ms, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_creation_tokens, total_tokens, cost_usd, cost_available"
+
+// usageEventProjection 是 usage_events 轻量投影，专门承接 select columns 的查询结果。
+type usageEventProjection struct {
+	ID                   int64
+	InstanceID           string
+	APIGroupKey          string
+	Provider             string
+	AuthType             string
+	RequestID            string
+	ExecutionID          *string `gorm:"column:execution_id"`
+	SessionID            string  `gorm:"column:session_id"`
+	ParentSessionID      *string `gorm:"column:parent_session_id"`
+	ClientIP             *string
+	XForwardedFor        *string
+	UserAgent            *string
+	Model                string
+	ModelAlias           *string `gorm:"column:model_alias"`
+	ResponseModel        string  `gorm:"column:response_model"`
+	ReasoningEffort      string
+	ServiceTier          string
+	EffectiveServiceTier string
+	ResponseServiceTier  string
+	ExecutorType         string
+	Endpoint             string
+	Timestamp            time.Time
+	Source               string
+	AuthIndex            string
+	Failed               bool
+	StatusCode           *int
+	Generate             *bool
+	Stream               *bool
+	LatencyMS            int64
+	TTFTMS               *int64 `gorm:"column:ttft_ms"`
+	InputTokens          int64
+	OutputTokens         int64
+	ReasoningTokens      int64
+	CacheReadTokens      int64
+	CacheCreationTokens  int64
+	TotalTokens          int64
+	// 保留 SQL NULL，读取时拒绝未完成费用，不能把它当作零价。
+	CostUSD       *float64
+	CostAvailable *bool
+
+	CacheCreationShortTokens *int64
+	CacheCreationLongTokens  *int64
+}
+
+// ListUsageEventsWithFilter 保留请求时间、身份、结果及 cursor 筛选，按页返回已存费用和可用性。
+// Snapshot 只提供当前展示风格，不重算费用；金额或可用性为 NULL／非法值时报错。
+func ListUsageEventsWithFilter(db *gorm.DB, filter dto.UsageQueryFilter, pricingSnapshot *pricing.Snapshot) (*dto.UsageEventsPageRecord, error) {
+	if db == nil {
+		return nil, fmt.Errorf("database is nil")
+	}
+
+	baseQuery := queryUsageEvents(db)
+	baseQuery = applyUsageEventListQuery(baseQuery, filter)
+
+	// 第一步：应用列表筛选，统计分页总数；详情最新游标和 cursor 续页不消费总数，跳过无用扫描。
+	totalCount := int64(-1)
+	if !filter.SkipTotalCount && (!filter.CursorMode || filter.CursorTimestamp == nil) {
+		if err := baseQuery.Count(&totalCount).Error; err != nil {
+			return nil, fmt.Errorf("count usage events: %w", err)
+		}
+	}
+
+	page := filter.Page
+	if page <= 0 {
+		page = 1
+	}
+	pageSize := filter.PageSize
+	if pageSize <= 0 {
+		pageSize = filter.Limit
+	}
+	if pageSize <= 0 {
+		pageSize = dto.DefaultUsageEventsLimit
+	}
+	offset := filter.Offset
+	if offset <= 0 {
+		offset = (page - 1) * pageSize
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	query := applyUsageEventListQuery(db.Model(&entities.UsageEvent{}), filter)
+	if filter.CursorMode && filter.CursorTimestamp != nil {
+		cursorTimestamp := timeutil.FormatStorageTime(*filter.CursorTimestamp)
+		query = query.Where(
+			"(timestamp < ? OR (timestamp = ? AND id < ?))",
+			cursorTimestamp,
+			cursorTimestamp,
+			filter.CursorID,
+		)
+	}
+	queryLimit := pageSize
+	if filter.CursorMode {
+		queryLimit++
+	}
+	query = query.Select(usageEventProjectionColumns).Order("timestamp DESC, id DESC").Limit(queryLimit)
+	if !filter.CursorMode {
+		query = query.Offset(offset)
+	}
+
+	rows, err := loadUsageEventRecordsForQuery(db, query, pricingSnapshot)
+	if err != nil {
+		return nil, err
+	}
+	hasMore := false
+	if filter.CursorMode && len(rows) > pageSize {
+		hasMore = true
+		rows = rows[:pageSize]
+	}
+	totalPages := 0
+	if totalCount > 0 {
+		totalPages = int((totalCount + int64(pageSize) - 1) / int64(pageSize))
+	}
+	return &dto.UsageEventsPageRecord{Events: rows, TotalCount: totalCount, Page: page, PageSize: pageSize, TotalPages: totalPages, HasMore: hasMore}, nil
+}
+
+// StreamUsageEventsWithFilter 用列表相同筛选逐行导出已存费用，不应用分页。
+// Snapshot 只读当前展示风格；NULL／非法费用或 emit 错误立即向调用方传播。
+func StreamUsageEventsWithFilter(db *gorm.DB, filter dto.UsageQueryFilter, emit func(dto.UsageEventRecord) error, pricingSnapshot *pricing.Snapshot) error {
+	if db == nil {
+		return fmt.Errorf("database is nil")
+	}
+	query := applyUsageEventListQuery(db.Model(&entities.UsageEvent{}), filter)
+	query = query.Select(usageEventExportProjectionColumns).Order("timestamp DESC, id DESC")
+	return streamUsageEventRecordsForQuery(db, query, emit, pricingSnapshot)
+}
+
+// Request Event Log Filter Options：只按时间窗口收集 model 候选值。
+func ListUsageEventFilterOptionsWithFilter(db *gorm.DB, filter dto.UsageQueryFilter) (*dto.UsageEventFilterOptionsRecord, error) {
+	if db == nil {
+		return nil, fmt.Errorf("database is nil")
+	}
+	models, err := listUsageEventModelFilterOptions(db, filter)
+	if err != nil {
+		return nil, err
+	}
+	return &dto.UsageEventFilterOptionsRecord{Models: models}, nil
+}
+
+func listUsageEventModelFilterOptions(db *gorm.DB, filter dto.UsageQueryFilter) ([]string, error) {
+	// 第一步：model 候选值只来自 usage_events，并且只套用时间窗口。
+	query := applyUsageEventFilterOptionsQuery(queryUsageEvents(db), filter)
+
+	// 第二步：只按 model 索引去重排序；空白值由内存兜底过滤，避免给索引扫描追加无意义条件。
+	var values []string
+	if err := query.Select("DISTINCT model").Order("model ASC").Pluck("model", &values).Error; err != nil {
+		return nil, fmt.Errorf("load usage event model filter options: %w", err)
+	}
+	models := values[:0]
+	for _, value := range values {
+		if strings.TrimSpace(value) == "" {
+			continue
+		}
+		models = append(models, value)
+	}
+	return models, nil
+}
+
+// queryUsageEvents 统一 usage_events 的 GORM model 入口，方便后续追加通用 scope。
+func queryUsageEvents(db *gorm.DB) *gorm.DB {
+	return db.Model(&entities.UsageEvent{})
+}
+
+func FindUsageEventRequestIDByID(db *gorm.DB, id int64) (string, error) {
+	if db == nil {
+		return "", fmt.Errorf("database is nil")
+	}
+	if id <= 0 {
+		return "", gorm.ErrRecordNotFound
+	}
+	var event entities.UsageEvent
+	if err := db.Select("request_id").Where("id = ?", id).First(&event).Error; err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(event.RequestID), nil
+}
+
+func loadUsageEventRecordsForQuery(db *gorm.DB, query *gorm.DB, pricingSnapshot *pricing.Snapshot) ([]dto.UsageEventRecord, error) {
+	var rows []dto.UsageEventRecord
+	// 列表和导出沿用相同投影与费用来源，避免分页或格式改变持久金额。
+	if err := streamUsageEventRecordsForQuery(db, query, func(record dto.UsageEventRecord) error {
+		rows = append(rows, record)
+		return nil
+	}, pricingSnapshot); err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+// streamUsageEventRecordsForQuery 按游标逐条读取已存费用；NULL 是未完成数据，不能冒充零价。
+func streamUsageEventRecordsForQuery(db *gorm.DB, query *gorm.DB, emit func(dto.UsageEventRecord) error, pricingSnapshot *pricing.Snapshot) error {
+	if emit == nil {
+		return fmt.Errorf("usage event stream callback is nil")
+	}
+	rows, err := query.Rows()
+	if err != nil {
+		return fmt.Errorf("load usage events: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var event usageEventProjection
+		if err := db.ScanRows(rows, &event); err != nil {
+			return fmt.Errorf("scan usage event: %w", err)
+		}
+		if event.CostUSD == nil || event.CostAvailable == nil {
+			return fmt.Errorf("usage event %d has NULL persisted cost or availability", event.ID)
+		}
+		if math.IsNaN(*event.CostUSD) || math.IsInf(*event.CostUSD, 0) {
+			return fmt.Errorf("usage event %d has non-finite persisted cost", event.ID)
+		}
+		record := usageEventProjectionToRecord(event)
+		record.CostUSD, record.CostAvailable = *event.CostUSD, *event.CostAvailable
+		record.PricingStyle = pricingSnapshot.PricingStyleForModel(record.Model, record.ModelAlias)
+		if err := emit(record); err != nil {
+			return err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate usage events: %w", err)
+	}
+	return nil
+}
+
+// usageEventProjectionToRecord 把数据库投影转换成 Request Event Log 的外部 DTO。
+func usageEventProjectionToRecord(event usageEventProjection) dto.UsageEventRecord {
+	// 对前端展示字段统一 trim，避免历史脏数据影响筛选和展示一致性。
+	return dto.UsageEventRecord{
+		ID:          event.ID,
+		InstanceID:  event.InstanceID,
+		Timestamp:   timeutil.NormalizeStorageTime(event.Timestamp),
+		APIGroupKey: strings.TrimSpace(event.APIGroupKey),
+		Model:       strings.TrimSpace(event.Model),
+		ModelAlias: func() string {
+			if event.ModelAlias == nil {
+				return ""
+			}
+			return strings.TrimSpace(*event.ModelAlias)
+		}(),
+		ResponseModel:        strings.TrimSpace(event.ResponseModel),
+		ReasoningEffort:      strings.TrimSpace(event.ReasoningEffort),
+		ServiceTier:          strings.TrimSpace(event.ServiceTier),
+		EffectiveServiceTier: strings.TrimSpace(event.EffectiveServiceTier),
+		ResponseServiceTier:  strings.TrimSpace(event.ResponseServiceTier),
+		ClientIP:             event.ClientIP,
+		XForwardedFor:        event.XForwardedFor,
+		UserAgent:            event.UserAgent,
+		ExecutorType:         strings.TrimSpace(event.ExecutorType),
+		Endpoint:             strings.TrimSpace(event.Endpoint),
+		AuthType:             strings.TrimSpace(event.AuthType),
+		RequestID:            strings.TrimSpace(event.RequestID),
+		ExecutionID: func() string {
+			if event.ExecutionID == nil {
+				return ""
+			}
+			return strings.TrimSpace(*event.ExecutionID)
+		}(),
+		SessionID:           strings.TrimSpace(event.SessionID),
+		ParentSessionID:     trimOptionalString(event.ParentSessionID),
+		Provider:            strings.TrimSpace(event.Provider),
+		Source:              strings.TrimSpace(event.Source),
+		AuthIndex:           strings.TrimSpace(event.AuthIndex),
+		Failed:              event.Failed,
+		StatusCode:          event.StatusCode,
+		Stream:              event.Stream,
+		LatencyMS:           event.LatencyMS,
+		TTFTMS:              event.TTFTMS,
+		InputTokens:         event.InputTokens,
+		OutputTokens:        event.OutputTokens,
+		ReasoningTokens:     event.ReasoningTokens,
+		CacheReadTokens:     event.CacheReadTokens,
+		CacheCreationTokens: event.CacheCreationTokens,
+		TotalTokens:         event.TotalTokens,
+
+		CacheCreationShortTokens: event.CacheCreationShortTokens,
+		CacheCreationLongTokens:  event.CacheCreationLongTokens,
+	}
+}
+
+// usageEventProjectionToEntity 把轻量投影转回实体，供内存聚合复用原有事件处理逻辑。
+func usageEventProjectionToEntity(event usageEventProjection) entities.UsageEvent {
+	// 这里不 trim 原始维度，后续聚合入口会按各自语义统一 normalize。
+	return entities.UsageEvent{
+		ID:                   event.ID,
+		InstanceID:           event.InstanceID,
+		APIGroupKey:          event.APIGroupKey,
+		Provider:             event.Provider,
+		AuthType:             event.AuthType,
+		Model:                event.Model,
+		ModelAlias:           event.ModelAlias,
+		ReasoningEffort:      event.ReasoningEffort,
+		ServiceTier:          event.ServiceTier,
+		EffectiveServiceTier: event.EffectiveServiceTier,
+		ResponseServiceTier:  event.ResponseServiceTier,
+		ExecutorType:         event.ExecutorType,
+		Endpoint:             event.Endpoint,
+		Timestamp:            event.Timestamp,
+		Source:               event.Source,
+		AuthIndex:            event.AuthIndex,
+		Failed:               event.Failed,
+		StatusCode:           event.StatusCode,
+		Generate:             event.Generate,
+		Stream:               event.Stream,
+		LatencyMS:            event.LatencyMS,
+		TTFTMS:               event.TTFTMS,
+		InputTokens:          event.InputTokens,
+		OutputTokens:         event.OutputTokens,
+		ReasoningTokens:      event.ReasoningTokens,
+		CacheReadTokens:      event.CacheReadTokens,
+		CacheCreationTokens:  event.CacheCreationTokens,
+		TotalTokens:          event.TotalTokens,
+		CostUSD:              event.CostUSD,
+		CostAvailable:        event.CostAvailable,
+	}
+}
+
+// usageOverviewStoredEventCost 只接受已完成回填的事件金额，保留显式免费与缺价的可用性区别。
+func usageOverviewStoredEventCost(event entities.UsageEvent) (float64, bool, error) {
+	if event.CostUSD == nil || event.CostAvailable == nil {
+		return 0, false, fmt.Errorf("usage event %d has unbackfilled cost", event.ID)
+	}
+	if math.IsNaN(*event.CostUSD) || math.IsInf(*event.CostUSD, 0) {
+		return 0, false, fmt.Errorf("usage event %d has non-finite cost", event.ID)
+	}
+	return *event.CostUSD, *event.CostAvailable, nil
+}
+
+// applyUsageQueryWindow 给 usage 查询追加时间过滤；Custom 使用半开区间避免带入下一时段边界。
+func applyUsageQueryWindow(query *gorm.DB, filter dto.UsageQueryFilter) *gorm.DB {
+	if instanceID := strings.TrimSpace(filter.InstanceID); instanceID != "" {
+		query = query.Where("instance_id = ?", instanceID)
+	}
+	// 查询参数和落库 timestamp 使用同一格式，避免 SQLite TEXT 范围比较失真。
+	if filter.StartTime != nil {
+		query = query.Where("timestamp >= ?", timeutil.FormatStorageTime(*filter.StartTime))
+	}
+	if filter.EndTime != nil {
+		operator := "timestamp <= ?"
+		if filter.EndExclusive {
+			operator = "timestamp < ?"
+		}
+		query = query.Where(operator, timeutil.FormatStorageTime(*filter.EndTime))
+	}
+	return query
+}
+
+// NormalizeUsageProvider 统一公开供应商键，兼容 OpenAI-compatible 实例名称。
+func NormalizeUsageProvider(value string) string {
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(value)), "openai-compatible-")
+}
+
+func applyUsageProviderScope(query *gorm.DB, filter dto.UsageQueryFilter) *gorm.DB {
+	if filter.Providers != nil {
+		query = query.Where("provider IN ?", filter.Providers)
+	}
+	return query
+}
+
+func applyUsageAuthIndexScope(query *gorm.DB, filter dto.UsageQueryFilter) *gorm.DB {
+	if filter.ProviderAuthIndexes != nil {
+		query = query.Where("auth_index IN ?", filter.ProviderAuthIndexes)
+	}
+	return query
+}
+
+func usageProviderExcluded(value string, values []string) bool {
+	if values == nil {
+		return false
+	}
+	for _, candidate := range values {
+		if value == candidate {
+			return false
+		}
+	}
+	return true
+}
+
+func applyUsageAPIKeyScope(query *gorm.DB, filter dto.UsageQueryFilter) *gorm.DB {
+	if apiGroupKey := strings.TrimSpace(filter.APIGroupKey); apiGroupKey != "" {
+		query = query.Where("api_group_key = ?", apiGroupKey)
+	}
+	if len(filter.ExcludedAPIGroupKeys) > 0 {
+		query = query.Where("api_group_key NOT IN ?", filter.ExcludedAPIGroupKeys)
+	}
+	return query
+}
+
+// Overview Tab 第一步：应用时间窗口和全局 API-Key 条件，后续 Overview 专属条件也从这里加。
+func applyUsageOverviewQuery(query *gorm.DB, filter dto.UsageQueryFilter) *gorm.DB {
+	query = applyUsageQueryWindow(query, filter)
+	return applyUsageAPIKeyScope(query, filter)
+}
+
+// Analysis Tab 第一步：应用时间窗口和全局 API-Key 条件，避免 Request Event Log 的筛选污染聚合。
+func applyUsageAnalysisTabQuery(query *gorm.DB, filter dto.UsageQueryFilter) *gorm.DB {
+	query = applyUsageQueryWindow(query, filter)
+	return applyUsageAPIKeyScope(query, filter)
+}
+
+// Request Event Log 筛选项第一步：只应用时间窗口，不叠加当前列表筛选。
+func applyUsageEventFilterOptionsQuery(query *gorm.DB, filter dto.UsageQueryFilter) *gorm.DB {
+	return applyUsageProviderScope(applyUsageQueryWindow(query, filter), filter)
+}
+
+// Request Event Log 列表第一步：在时间窗口上叠加 model/auth_index/result。
+func applyUsageEventListQuery(query *gorm.DB, filter dto.UsageQueryFilter) *gorm.DB {
+	query = applyUsageProviderScope(query, filter)
+	query = applyUsageQueryWindow(query, filter)
+	query = applyUsageAPIKeyScope(query, filter)
+	if filter.MaxID != nil {
+		query = query.Where("id <= ?", *filter.MaxID)
+	}
+	if model := strings.TrimSpace(filter.Model); model != "" {
+		query = query.Where("model = ?", model)
+	}
+	if authIndex := strings.TrimSpace(filter.AuthIndex); authIndex != "" {
+		// Source 下拉在 API 层已转换成 auth_index，仓储层只保留真实查询维度。
+		query = query.Where("auth_index = ?", authIndex)
+	}
+	if authType := strings.TrimSpace(filter.AuthType); authType != "" {
+		query = query.Where("auth_type = ?", authType)
+	}
+	switch strings.TrimSpace(filter.Result) {
+	case "success":
+		query = query.Where("failed = ?", false)
+	case "failed":
+		query = query.Where("failed = ?", true)
+	}
+	return query
+}
+
+// BuildAnalysisWithFilter 从 active Key 的小时／日汇总生成趋势和四维构成，只累加已存总费用。
+// 调用方先解析时间范围；本查询沿既有自然日和完整小时边界，不读取未聚合原始事件。
+// resolvers 可选：fork 用价格表把 provider 前缀模型名归并到注册名；缺省时保持原始模型名。
+func BuildAnalysisWithFilter(db *gorm.DB, filter dto.UsageQueryFilter, resolvers ...pricing.Resolver) (*dto.AnalysisRecord, error) {
+	var costResolver pricing.Resolver
+	if len(resolvers) > 0 {
+		costResolver = resolvers[0]
+	}
+	if db == nil {
+		return nil, fmt.Errorf("database is nil")
+	}
+	if filter.StartTime == nil || filter.EndTime == nil {
+		return nil, fmt.Errorf("analysis requires start_time and end_time")
+	}
+	bucketByDay := analysisUsesDailyStats(filter)
+	record := &dto.AnalysisRecord{
+		Granularity: func() dto.AnalysisGranularity {
+			if bucketByDay {
+				return dto.AnalysisGranularityDaily
+			}
+			return dto.AnalysisGranularityHourly
+		}(),
+		RangeStart: filter.StartTime,
+		RangeEnd:   filter.EndTime,
+		CostSummary: dto.AnalysisCostSummaryRecord{
+			CostAvailable: true,
+		},
+	}
+
+	isRolling := timeutil.IsUsageRollingHourRange(filter.Range) || timeutil.IsUsageRollingDayRange(filter.Range)
+	if isRolling || (!bucketByDay && usageOverviewCurrentRightBoundary(filter, usageOverviewQueryNow(filter))) {
+		// 滚动范围和按小时的当前范围按 Overview 相同的精确窗口聚合，保证两页合计一致；按日的当前范围保持自然日汇总契约。
+		if err := buildAnalysisExactWindow(db, filter, record, costResolver); err != nil {
+			return nil, err
+		}
+		return record, nil
+	}
+
+	if bucketByDay {
+		dailyStart := timeutil.NormalizeStorageTime(*filter.StartTime)
+		dailyEnd := timeutil.NormalizeStorageTime(*filter.EndTime)
+		if timeutil.IsUsageRollingDayRange(filter.Range) {
+			// Rolling Days 与 Custom + Day 统一为包含首尾日期的自然日半开区间。
+			dailyStart, dailyEnd = analysisRollingDayWindow(dailyStart, dailyEnd)
+		}
+		record.RangeStart = &dailyStart
+		record.RangeEnd = &dailyEnd
+		// Custom + Day 已由解析层对齐自然日；两类日范围都只读取 daily 汇总。
+		dailyRows, err := loadAnalysisOverviewDailyStatsWithFilter(db, filter, dailyStart, dailyEnd)
+		if err != nil {
+			return nil, err
+		}
+		dailyIdentityLookup, err := loadAnalysisProjectionIdentityLookup(db, filter.InstanceID, dailyRows)
+		if err != nil {
+			return nil, err
+		}
+		applyAnalysisDailyRows(record, dailyRows, dailyIdentityLookup, dailyStart, dailyEnd, costResolver)
+		return record, nil
+	}
+
+	fullStart, fullEnd := usageOverviewFullHourWindow(*filter.StartTime, *filter.EndTime)
+	fullEnd = analysisHourlyStatsEnd(filter, fullEnd)
+	if !fullEnd.After(fullStart) {
+		return record, nil
+	}
+	rows, err := loadAnalysisOverviewHourlyStatsWithFilter(db, filter, fullStart, fullEnd)
+	if err != nil {
+		return nil, err
+	}
+	identityLookup, err := loadAnalysisProjectionIdentityLookup(db, filter.InstanceID, rows)
+	if err != nil {
+		return nil, err
+	}
+	applyAnalysisHourlyRows(record, rows, identityLookup, fullStart, fullEnd, costResolver)
+	fillAnalysisFullDayHourlyBuckets(record, filter)
+	return record, nil
+}
+
+// analysisRollingDayWindow 把滚动日范围扩展为包含首尾日期的本地自然日半开区间。
+func analysisRollingDayWindow(start, end time.Time) (time.Time, time.Time) {
+	localStart := timeutil.NormalizeStorageTime(start)
+	localEnd := timeutil.NormalizeStorageTime(end)
+	startDay, _ := timeutil.DayBounds(timeutil.DateOf(localStart), localStart.Location())
+	endDay, _ := timeutil.DayBounds(timeutil.DateOf(localEnd), localEnd.Location())
+	return startDay.Start, endDay.End
+}
+
+func analysisHourlyStatsEnd(filter dto.UsageQueryFilter, fullEnd time.Time) time.Time {
+	if filter.StartTime == nil || filter.EndTime == nil {
+		return fullEnd
+	}
+	if timeutil.IsUsageRollingHourRange(filter.Range) || timeutil.IsUsageRollingDayRange(filter.Range) {
+		if timeutil.NormalizeStorageTime(*filter.EndTime).After(fullEnd) {
+			return fullEnd.Add(time.Hour)
+		}
+		return fullEnd
+	}
+	switch filter.Range {
+	case "today", "yesterday":
+	default:
+		return fullEnd
+	}
+	start := timeutil.NormalizeStorageTime(*filter.StartTime)
+	bounds, _ := timeutil.DayBounds(timeutil.DateOf(start), start.Location())
+	dayBoundaryEnd := bounds.End
+	if dayBoundaryEnd.After(fullEnd) {
+		return dayBoundaryEnd
+	}
+	return fullEnd
+}
+
+type analysisHeatmapKey struct {
+	instanceID string
+	apiKey     string
+	model      string
+}
+
+type analysisModelUsageKey struct {
+	bucket time.Time
+	model  string
+}
+
+const analysisIdentityLookupBatchSize = 900
+
+type analysisIdentityInfo struct {
+	provider string
+	identity string
+	label    string
+	authType entities.UsageIdentityAuthType
+}
+
+type analysisIdentityLookup map[entities.UsageIdentityAuthType]map[string]analysisIdentityInfo
+
+func emptyAnalysisLatencyDiagnosticsRecord() dto.AnalysisLatencyDiagnosticsRecord {
+	return dto.AnalysisLatencyDiagnosticsRecord{
+		Points:  []dto.AnalysisLatencyPointRecord{},
+		Density: []dto.AnalysisLatencyDensityCellRecord{},
+	}
+}
+
+func loadAnalysisProjectionIdentityLookup(db *gorm.DB, instanceID string, rows []analysisOverviewStatProjection) (analysisIdentityLookup, error) {
+	authIndexes := make([]string, 0, len(rows))
+	seen := map[string]struct{}{}
+	for _, row := range rows {
+		authIndex := strings.TrimSpace(row.AuthIndex)
+		if authIndex == "" {
+			continue
+		}
+		if _, ok := seen[authIndex]; ok {
+			continue
+		}
+		seen[authIndex] = struct{}{}
+		authIndexes = append(authIndexes, authIndex)
+	}
+	return loadAnalysisIdentityLookup(db, instanceID, authIndexes)
+}
+
+func loadAnalysisIdentityLookup(db *gorm.DB, instanceID string, authIndexes []string) (analysisIdentityLookup, error) {
+	lookup := analysisIdentityLookup{
+		entities.UsageIdentityAuthTypeCredential: map[string]analysisIdentityInfo{},
+		entities.UsageIdentityAuthTypeAIProvider: map[string]analysisIdentityInfo{},
+	}
+	if len(authIndexes) == 0 {
+		return lookup, nil
+	}
+	for start := 0; start < len(authIndexes); start += analysisIdentityLookupBatchSize {
+		end := min(start+analysisIdentityLookupBatchSize, len(authIndexes))
+		var identities []entities.UsageIdentity
+		query := db.Where("identity IN ? AND auth_type IN ? AND is_deleted = ?", authIndexes[start:end], []entities.UsageIdentityAuthType{entities.UsageIdentityAuthTypeCredential, entities.UsageIdentityAuthTypeAIProvider}, false)
+		if instanceID = strings.TrimSpace(instanceID); instanceID != "" {
+			query = query.Where("instance_id = ?", instanceID)
+		}
+		if err := query.Find(&identities).Error; err != nil {
+			return nil, fmt.Errorf("load analysis usage identities: %w", err)
+		}
+		for _, identity := range identities {
+			label := helper.UsageIdentityDisplayName(identity)
+			provider := identity.Provider
+			if strings.TrimSpace(provider) == "" {
+				provider = identity.Type
+			}
+			lookup[identity.AuthType][analysisIdentityKey(identity.InstanceID, identity.Identity)] = analysisIdentityInfo{identity: identity.Identity, label: label, authType: identity.AuthType, provider: NormalizeUsageProvider(provider)}
+		}
+	}
+	return lookup, nil
+}
+
+// applyAnalysisHourlyRows 保留趋势、构成和排序输入的原Token／请求口径，金额只取已存小时列。
+func applyAnalysisHourlyRows(record *dto.AnalysisRecord, rows []analysisOverviewStatProjection, identityLookup analysisIdentityLookup, start, end time.Time, costResolver pricing.Resolver) {
+	speed := newAnalysisModelSpeed(start, end, false)
+	bucketTotals := map[time.Time]*dto.AnalysisTokenUsageBucketRecord{}
+	modelUsageTotals := map[analysisModelUsageKey]*dto.AnalysisModelUsageRecord{}
+	apiTotals := map[string]*dto.AnalysisCompositionRecord{}
+	modelTotals := map[string]*dto.AnalysisCompositionRecord{}
+	credentialTotals := map[string]*dto.AnalysisCompositionRecord{}
+	aiProviderTotals := map[string]*dto.AnalysisCompositionRecord{}
+	providerTotals := map[string]*dto.AnalysisCompositionRecord{}
+	heatmapTotals := map[analysisHeatmapKey]*dto.AnalysisHeatmapRecord{}
+	for _, row := range rows {
+		bucket := timeutil.NormalizeStorageTime(row.BucketStart).Truncate(time.Hour)
+		cost, costAvailable := *row.CostUSD, *row.UnavailableCostCount == 0
+		speed.add(row, bucket)
+		modelName := resolveAnalysisModelName(costResolver, row)
+		applyAnalysisRow(record, bucketTotals, modelUsageTotals, apiTotals, modelTotals, heatmapTotals, bucket, row.InstanceID, row.APIGroupKey, modelName, row.RequestCount, row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheCreationTokens, row.ReasoningTokens, row.TotalTokens, cost, costAvailable)
+		applyAnalysisIdentityComposition(identityLookup, credentialTotals, aiProviderTotals, providerTotals, row.InstanceID, row.AuthIndex, row.RequestCount, row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheCreationTokens, row.ReasoningTokens, row.TotalTokens, cost, costAvailable)
+	}
+	record.ModelSpeed = speed.finalize()
+	finalizeAnalysisRecord(record, bucketTotals, modelUsageTotals, apiTotals, modelTotals, credentialTotals, aiProviderTotals, providerTotals, heatmapTotals)
+}
+
+// applyAnalysisDailyRows 沿自然日桶聚合已存费用和原Token，供长范围图表及四维统计复用。
+func applyAnalysisDailyRows(record *dto.AnalysisRecord, dailyRows []analysisOverviewStatProjection, dailyIdentityLookup analysisIdentityLookup, start, end time.Time, costResolver pricing.Resolver) {
+	speed := newAnalysisModelSpeed(start, end, true)
+	bucketTotals := map[time.Time]*dto.AnalysisTokenUsageBucketRecord{}
+	modelUsageTotals := map[analysisModelUsageKey]*dto.AnalysisModelUsageRecord{}
+	apiTotals := map[string]*dto.AnalysisCompositionRecord{}
+	modelTotals := map[string]*dto.AnalysisCompositionRecord{}
+	credentialTotals := map[string]*dto.AnalysisCompositionRecord{}
+	aiProviderTotals := map[string]*dto.AnalysisCompositionRecord{}
+	providerTotals := map[string]*dto.AnalysisCompositionRecord{}
+	heatmapTotals := map[analysisHeatmapKey]*dto.AnalysisHeatmapRecord{}
+	for _, row := range dailyRows {
+		bucket := timeutil.NormalizeStorageTime(row.BucketStart)
+		cost, costAvailable := *row.CostUSD, *row.UnavailableCostCount == 0
+		speed.add(row, bucket)
+		modelName := resolveAnalysisModelName(costResolver, row)
+		applyAnalysisRow(record, bucketTotals, modelUsageTotals, apiTotals, modelTotals, heatmapTotals, bucket, row.InstanceID, row.APIGroupKey, modelName, row.RequestCount, row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheCreationTokens, row.ReasoningTokens, row.TotalTokens, cost, costAvailable)
+		applyAnalysisIdentityComposition(dailyIdentityLookup, credentialTotals, aiProviderTotals, providerTotals, row.InstanceID, row.AuthIndex, row.RequestCount, row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheCreationTokens, row.ReasoningTokens, row.TotalTokens, cost, costAvailable)
+	}
+	record.ModelSpeed = speed.finalize()
+	finalizeAnalysisRecord(record, bucketTotals, modelUsageTotals, apiTotals, modelTotals, credentialTotals, aiProviderTotals, providerTotals, heatmapTotals)
+}
+
+// resolveAnalysisModelName 将 provider 前缀的模型名归并到价格表注册的规范名（fork 功能，规则见 pricing.Resolver.ResolveModelName）。
+// 未注册价格的模型仍按原始名称分开统计，不作任何猜测性合并。
+func resolveAnalysisModelName(costResolver pricing.Resolver, row analysisOverviewStatProjection) string {
+	return costResolver.ResolveModelName(pricing.UsageDimensions{Model: row.Model})
+}
+
+// applyAnalysisRow 将同一已存总费用分配给时间、Key、模型和热力图，保留各表原分母。
+func applyAnalysisRow(record *dto.AnalysisRecord, bucketTotals map[time.Time]*dto.AnalysisTokenUsageBucketRecord, modelUsageTotals map[analysisModelUsageKey]*dto.AnalysisModelUsageRecord, apiTotals, modelTotals map[string]*dto.AnalysisCompositionRecord, heatmapTotals map[analysisHeatmapKey]*dto.AnalysisHeatmapRecord, bucket time.Time, instanceID, apiGroupKey, model string, requests, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, reasoningTokens, totalTokens int64, costUSD float64, costAvailable bool) {
+	apiKey := normalizeUsageOverviewDimension(apiGroupKey)
+	modelName := normalizeUsageOverviewDimension(model)
+	apiScopeKey := analysisIdentityKey(instanceID, apiKey)
+	bucketTotal := bucketTotals[bucket]
+	if bucketTotal == nil {
+		bucketTotal = &dto.AnalysisTokenUsageBucketRecord{Bucket: bucket, CostAvailable: true}
+		bucketTotals[bucket] = bucketTotal
+	}
+	bucketTotal.Requests += requests
+	bucketTotal.InputTokens += inputTokens
+	bucketTotal.OutputTokens += outputTokens
+	bucketTotal.CacheReadTokens += cacheReadTokens
+	bucketTotal.CacheCreationTokens += cacheCreationTokens
+	bucketTotal.ReasoningTokens += reasoningTokens
+	bucketTotal.TotalTokens += totalTokens
+	bucketTotal.CostUSD += costUSD
+	if !costAvailable {
+		bucketTotal.CostAvailable = false
+	}
+
+	modelUsageKey := analysisModelUsageKey{bucket: bucket, model: modelName}
+	modelUsage := modelUsageTotals[modelUsageKey]
+	if modelUsage == nil {
+		modelUsage = &dto.AnalysisModelUsageRecord{Bucket: bucket, Model: modelName}
+		modelUsageTotals[modelUsageKey] = modelUsage
+	}
+	modelUsage.TotalTokens += totalTokens
+	modelUsage.Requests += requests
+
+	apiTotal := apiTotals[apiScopeKey]
+	if apiTotal == nil {
+		apiTotal = &dto.AnalysisCompositionRecord{InstanceID: instanceID, Key: apiKey, CostAvailable: true}
+		apiTotals[apiScopeKey] = apiTotal
+	}
+	applyAnalysisCompositionTotals(apiTotal, requests, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, reasoningTokens, totalTokens, costUSD, costAvailable)
+
+	modelTotal := modelTotals[modelName]
+	if modelTotal == nil {
+		modelTotal = &dto.AnalysisCompositionRecord{Key: modelName, CostAvailable: true}
+		modelTotals[modelName] = modelTotal
+	}
+	applyAnalysisCompositionTotals(modelTotal, requests, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, reasoningTokens, totalTokens, costUSD, costAvailable)
+
+	heatmapKey := analysisHeatmapKey{instanceID: instanceID, apiKey: apiKey, model: modelName}
+	heatmapTotal := heatmapTotals[heatmapKey]
+	if heatmapTotal == nil {
+		heatmapTotal = &dto.AnalysisHeatmapRecord{InstanceID: instanceID, APIKey: apiKey, Model: modelName, CostAvailable: true}
+		heatmapTotals[heatmapKey] = heatmapTotal
+	}
+	heatmapTotal.Requests += requests
+	heatmapTotal.InputTokens += inputTokens
+	heatmapTotal.OutputTokens += outputTokens
+	heatmapTotal.CacheReadTokens += cacheReadTokens
+	heatmapTotal.CacheCreationTokens += cacheCreationTokens
+	heatmapTotal.ReasoningTokens += reasoningTokens
+	heatmapTotal.TotalTokens += totalTokens
+	heatmapTotal.CostUSD += costUSD
+	if !costAvailable {
+		heatmapTotal.CostAvailable = false
+	}
+
+	record.CostSummary.TotalCostUSD += costUSD
+	if !costAvailable {
+		record.CostSummary.CostAvailable = false
+	}
+}
+
+func applyAnalysisCompositionTotals(item *dto.AnalysisCompositionRecord, requests, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, reasoningTokens, totalTokens int64, costUSD float64, costAvailable bool) {
+	item.Requests += requests
+	item.InputTokens += inputTokens
+	item.OutputTokens += outputTokens
+	item.CacheReadTokens += cacheReadTokens
+	item.CacheCreationTokens += cacheCreationTokens
+	item.ReasoningTokens += reasoningTokens
+	item.TotalTokens += totalTokens
+	item.CostUSD += costUSD
+	if !costAvailable {
+		item.CostAvailable = false
+	}
+}
+
+// applyAnalysisIdentityComposition 把已存总费用归到已知凭证和供应商身份，未知身份不伪造分组。
+func applyAnalysisIdentityComposition(identityLookup analysisIdentityLookup, credentialTotals, aiProviderTotals, providerTotals map[string]*dto.AnalysisCompositionRecord, instanceID, authIndex string, requests, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, reasoningTokens, totalTokens int64, costUSD float64, costAvailable bool) {
+	authIndex = strings.TrimSpace(authIndex)
+	if authIndex == "" {
+		return
+	}
+	if identity, ok := identityLookup.find(entities.UsageIdentityAuthTypeCredential, instanceID, authIndex); ok {
+		applyAnalysisIdentityCompositionTotal(credentialTotals, instanceID, identity, requests, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, reasoningTokens, totalTokens, costUSD, costAvailable)
+	}
+	if identity, ok := identityLookup.find(entities.UsageIdentityAuthTypeAIProvider, instanceID, authIndex); ok {
+		applyAnalysisIdentityCompositionTotal(aiProviderTotals, instanceID, identity, requests, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, reasoningTokens, totalTokens, costUSD, costAvailable)
+	}
+	for _, kind := range []entities.UsageIdentityAuthType{entities.UsageIdentityAuthTypeCredential, entities.UsageIdentityAuthTypeAIProvider} {
+		identity, ok := identityLookup.find(kind, instanceID, authIndex)
+		if !ok || identity.provider == "" {
+			continue
+		}
+		item := providerTotals[identity.provider]
+		if item == nil {
+			item = &dto.AnalysisCompositionRecord{Key: identity.provider, Label: identity.provider, CostAvailable: true}
+			providerTotals[identity.provider] = item
+		}
+		applyAnalysisCompositionTotals(item, requests, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, reasoningTokens, totalTokens, costUSD, costAvailable)
+		break
+	}
+}
+
+func applyAnalysisIdentityCompositionTotal(totals map[string]*dto.AnalysisCompositionRecord, instanceID string, identity analysisIdentityInfo, requests, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, reasoningTokens, totalTokens int64, costUSD float64, costAvailable bool) {
+	key := analysisIdentityKey(instanceID, identity.identity)
+	item := totals[key]
+	if item == nil {
+		item = &dto.AnalysisCompositionRecord{InstanceID: instanceID, Key: identity.identity, Label: identity.label, CostAvailable: true}
+		totals[key] = item
+	}
+	applyAnalysisCompositionTotals(item, requests, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, reasoningTokens, totalTokens, costUSD, costAvailable)
+}
+
+func (lookup analysisIdentityLookup) find(authType entities.UsageIdentityAuthType, instanceID, identity string) (analysisIdentityInfo, bool) {
+	byIdentity := lookup[authType]
+	if byIdentity == nil {
+		return analysisIdentityInfo{}, false
+	}
+	item, ok := byIdentity[analysisIdentityKey(instanceID, identity)]
+	return item, ok
+}
+
+func analysisIdentityKey(instanceID, identity string) string {
+	instanceID = strings.TrimSpace(instanceID)
+	if instanceID == "" {
+		instanceID = entities.LegacyCPAInstanceID
+	}
+	return instanceID + "\x00" + strings.TrimSpace(identity)
+}
+
+func fillAnalysisFullDayHourlyBuckets(record *dto.AnalysisRecord, filter dto.UsageQueryFilter) {
+	if record == nil || record.Granularity != dto.AnalysisGranularityHourly || filter.StartTime == nil {
+		return
+	}
+	if filter.Range != "today" && filter.Range != "yesterday" {
+		return
+	}
+	localStart := timeutil.NormalizeStorageTime(*filter.StartTime)
+	bounds, _ := timeutil.DayBounds(timeutil.DateOf(localStart), localStart.Location())
+	start := localStart.Truncate(time.Hour)
+	bucketByTime := make(map[time.Time]dto.AnalysisTokenUsageBucketRecord, len(record.TokenUsage)+24)
+	for _, bucket := range record.TokenUsage {
+		bucketByTime[timeutil.NormalizeStorageTime(bucket.Bucket).Truncate(time.Hour)] = bucket
+	}
+	record.TokenUsage = record.TokenUsage[:0]
+	for bucketTime := start; !bucketTime.After(bounds.End); bucketTime = bucketTime.Add(time.Hour) {
+		bucket, ok := bucketByTime[bucketTime]
+		if !ok {
+			bucket = dto.AnalysisTokenUsageBucketRecord{Bucket: bucketTime, CostAvailable: true}
+		}
+		record.TokenUsage = append(record.TokenUsage, bucket)
+	}
+}
+
+func finalizeAnalysisRecord(record *dto.AnalysisRecord, bucketTotals map[time.Time]*dto.AnalysisTokenUsageBucketRecord, modelUsageTotals map[analysisModelUsageKey]*dto.AnalysisModelUsageRecord, apiTotals, modelTotals, credentialTotals, aiProviderTotals, providerTotals map[string]*dto.AnalysisCompositionRecord, heatmapTotals map[analysisHeatmapKey]*dto.AnalysisHeatmapRecord) {
+	for _, bucket := range bucketTotals {
+		record.TokenUsage = append(record.TokenUsage, *bucket)
+	}
+	sort.Slice(record.TokenUsage, func(i, j int) bool { return record.TokenUsage[i].Bucket.Before(record.TokenUsage[j].Bucket) })
+	for _, item := range modelUsageTotals {
+		record.ModelUsage = append(record.ModelUsage, *item)
+	}
+	sort.Slice(record.ModelUsage, func(i, j int) bool {
+		if record.ModelUsage[i].Bucket.Equal(record.ModelUsage[j].Bucket) {
+			return record.ModelUsage[i].Model < record.ModelUsage[j].Model
+		}
+		return record.ModelUsage[i].Bucket.Before(record.ModelUsage[j].Bucket)
+	})
+	for _, item := range apiTotals {
+		record.APIKeyComposition = append(record.APIKeyComposition, *item)
+	}
+	sortAnalysisComposition(record.APIKeyComposition)
+	for _, item := range modelTotals {
+		record.ModelComposition = append(record.ModelComposition, *item)
+		record.ModelEfficiency = append(record.ModelEfficiency, buildAnalysisModelEfficiencyRecord(*item))
+	}
+	sortAnalysisComposition(record.ModelComposition)
+	sort.Slice(record.ModelEfficiency, func(i, j int) bool {
+		if record.ModelEfficiency[i].CostUSD == record.ModelEfficiency[j].CostUSD {
+			if record.ModelEfficiency[i].TotalTokens == record.ModelEfficiency[j].TotalTokens {
+				return record.ModelEfficiency[i].Model < record.ModelEfficiency[j].Model
+			}
+			return record.ModelEfficiency[i].TotalTokens > record.ModelEfficiency[j].TotalTokens
+		}
+		return record.ModelEfficiency[i].CostUSD > record.ModelEfficiency[j].CostUSD
+	})
+	for _, item := range credentialTotals {
+		record.CredentialsComposition = append(record.CredentialsComposition, *item)
+	}
+	sortAnalysisComposition(record.CredentialsComposition)
+	for _, item := range aiProviderTotals {
+		record.AIProviderComposition = append(record.AIProviderComposition, *item)
+	}
+	sortAnalysisComposition(record.AIProviderComposition)
+	for _, item := range providerTotals {
+		record.ProviderComposition = append(record.ProviderComposition, *item)
+	}
+	sortAnalysisComposition(record.ProviderComposition)
+	for _, cell := range heatmapTotals {
+		record.Heatmap = append(record.Heatmap, *cell)
+	}
+	sort.Slice(record.Heatmap, func(i, j int) bool {
+		if record.Heatmap[i].APIKey == record.Heatmap[j].APIKey {
+			return record.Heatmap[i].Model < record.Heatmap[j].Model
+		}
+		return record.Heatmap[i].APIKey < record.Heatmap[j].APIKey
+	})
+}
+
+func buildAnalysisModelEfficiencyRecord(item dto.AnalysisCompositionRecord) dto.AnalysisModelEfficiencyRecord {
+	result := dto.AnalysisModelEfficiencyRecord{
+		Model:               item.Key,
+		Requests:            item.Requests,
+		InputTokens:         item.InputTokens,
+		OutputTokens:        item.OutputTokens,
+		CacheReadTokens:     item.CacheReadTokens,
+		CacheCreationTokens: item.CacheCreationTokens,
+		ReasoningTokens:     item.ReasoningTokens,
+		TotalTokens:         item.TotalTokens,
+		CostUSD:             item.CostUSD,
+		CostAvailable:       item.CostAvailable,
+	}
+	if item.Requests > 0 {
+		result.CostPerRequestUSD = item.CostUSD / float64(item.Requests)
+		result.OutputTokensPerRequest = float64(item.OutputTokens) / float64(item.Requests)
+	}
+	if item.InputTokens > 0 {
+		result.CacheReadRate = float64(item.CacheReadTokens) / float64(item.InputTokens)
+	}
+	return result
+}
+
+func sortAnalysisComposition(items []dto.AnalysisCompositionRecord) {
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].TotalTokens == items[j].TotalTokens {
+			return items[i].Key < items[j].Key
+		}
+		return items[i].TotalTokens > items[j].TotalTokens
+	})
+}
+
+// BuildUsageOverviewWithFilterAndRecentCache 用完整小时／日桶和窄边界事件合并已存费用，保持精确时间筛选。
+func BuildUsageOverviewWithFilterAndRecentCache(db *gorm.DB, filter dto.UsageQueryFilter, recentCache *UsageRecentEventCache) (*dto.UsageOverviewRecord, error) {
+	if filter.ComparisonOnly {
+		return nil, fmt.Errorf("comparison-only overview requires comparison query")
+	}
+	return buildUsageOverviewWithFilterAndRecentCache(db, filter, recentCache)
+}
+
+// BuildUsageOverviewComparisonsWithFilterAndRecentCache 沿普通总览范围规划与读取事务汇总四维已存费用。
+func BuildUsageOverviewComparisonsWithFilterAndRecentCache(db *gorm.DB, filter dto.UsageQueryFilter, recentCache *UsageRecentEventCache) (*dto.UsageOverviewRecord, error) {
+	filter.ComparisonOnly = true
+	return buildUsageOverviewWithFilterAndRecentCache(db, filter, recentCache)
+}
+
+// buildUsageOverviewWithFilterAndRecentCache 让普通总览与比较共享完整桶及窄边界规划，只从存储读费用。
+func buildUsageOverviewWithFilterAndRecentCache(db *gorm.DB, filter dto.UsageQueryFilter, recentCache *UsageRecentEventCache) (*dto.UsageOverviewRecord, error) {
+	if db == nil {
+		return nil, fmt.Errorf("database is nil")
+	}
+
+	// Overview 页面现在必须先由 API 层把 4h/8h/custom 等 range 解析成具体时间窗口。
+	if filter.StartTime == nil || filter.EndTime == nil {
+		return nil, fmt.Errorf("usage overview requires start_time and end_time")
+	}
+
+	// 独立比较查询使用同一个数据库快照，避免增量写入夹在边界与 rollup 读取之间。
+	if filter.ComparisonOnly {
+		var overview *dto.UsageOverviewRecord
+		err := db.Clauses(dbresolver.Read).Transaction(func(tx *gorm.DB) error {
+			var err error
+			overview, err = buildUsageOverviewFromStats(tx, filter, recentCache)
+			return err
+		})
+		return overview, err
+	}
+	overview, err := buildUsageOverviewFromStats(db, filter, recentCache)
+	if err != nil {
+		return nil, err
+	}
+	return overview, nil
+}
+
+// BuildUsageOverviewRealtimeWithFilterAndRecentCache 单独构建实时图表；cache 不可用时仅回退窄窗事件。
+func BuildUsageOverviewRealtimeWithFilterAndRecentCache(db *gorm.DB, filter dto.UsageQueryFilter, recentCache *UsageRecentEventCache) (dto.UsageOverviewRealtimeRecord, error) {
+	if db == nil {
+		return dto.UsageOverviewRealtimeRecord{}, fmt.Errorf("database is nil")
+	}
+	return buildUsageOverviewRealtime(db, filter, recentCache)
+}
+
+// newUsageOverviewRecord 初始化顶部统计返回结构中的 map，避免后续聚合写入 nil map。
+func newUsageOverviewRecord(windowMinutes int64) *dto.UsageOverviewRecord {
+	return &dto.UsageOverviewRecord{
+		Usage: &dto.StatisticsSnapshot{},
+		Summary: dto.UsageOverviewSummaryRecord{
+			WindowMinutes: windowMinutes,
+			CostAvailable: true,
+		},
+		Series: newUsageOverviewSeriesRecord(),
+	}
+}
+
+// buildUsageOverviewFromStats 用预聚合表覆盖完整 bucket，用原始事件补偿窗口边界。
+func buildUsageOverviewFromStats(db *gorm.DB, filter dto.UsageQueryFilter, recentCache *UsageRecentEventCache) (*dto.UsageOverviewRecord, error) {
+	// queryNow 固定本次仓储查询的“当前时刻”，避免不同步骤各自 time.Now() 造成边界漂移。
+	queryNow := usageOverviewQueryNow(filter)
+	// currentRight 只描述范围语义：滚动范围和今天类范围要读取最新缓存，不用 end 截断。
+	currentRight := usageOverviewCurrentRightBoundary(filter, queryNow)
+	// effectiveFilter 只把未来结束时间压到 queryNow，避免 today/custom 当天查到未来 bucket。
+	effectiveFilter := usageOverviewEffectiveFilter(filter, queryNow)
+
+	// 先确定主序列粒度，后续 raw event 与 stats row 共用这一规则。
+	windowMinutes := computeWindowMinutes(effectiveFilter)
+	bucketByDay := shouldBucketUsageOverviewByDay(effectiveFilter, windowMinutes)
+	overview := newUsageOverviewRecord(windowMinutes)
+	if filter.ComparisonOnly {
+		comparisonFilter := effectiveFilter
+		if filter.Range == "custom" {
+			comparisonFilter = filter
+			bucketByDay = filter.CustomUnit == "day"
+		}
+		overview.Comparisons = newUsageOverviewComparisons(comparisonFilter, bucketByDay)
+	}
+	if strings.TrimSpace(filter.Range) == "custom" {
+		switch strings.TrimSpace(filter.CustomUnit) {
+		case "hour":
+			// Custom 小时的边界已由 API 对齐，包含当前小时也只读取增量 hourly 桶。
+			if err := loadAndApplyUsageOverviewStats(overview, db, filter, *filter.StartTime, *filter.EndTime, "hourly", false); err != nil {
+				return nil, err
+			}
+			finalizeUsageOverview(overview)
+			return overview, nil
+		case "day":
+			// Custom 天始终读取完整 daily 桶，当前日由后台增量汇总持续刷新。
+			if err := loadAndApplyUsageOverviewStats(overview, db, filter, *filter.StartTime, *filter.EndTime, "daily", true); err != nil {
+				return nil, err
+			}
+			finalizeUsageOverview(overview)
+			return overview, nil
+		}
+	}
+
+	// fullStart/fullEnd 是能被 hourly stats 完整覆盖的半开区间。
+	fullStart, fullEnd := usageOverviewFullHourWindow(*effectiveFilter.StartTime, *effectiveFilter.EndTime)
+	// 原始事件只补顶部统计的窄边界，不扩大到完整小时或自然日内部。
+	rawEventWindows := usageOverviewRawEventWindows(effectiveFilter, fullStart, fullEnd, currentRight)
+
+	// 非整点窗口的头尾不能用小时 stats，否则会把窗口外事件算进去。
+	boundaryEvents, err := loadUsageOverviewRawEventWindowsWithFilter(db, effectiveFilter, rawEventWindows, recentCache)
+	if err != nil {
+		return nil, err
+	}
+	var boundaryIdentityLookup analysisIdentityLookup
+	if overview.Comparisons != nil {
+		authIndexes := make([]string, 0, len(boundaryEvents))
+		seen := make(map[string]struct{}, len(boundaryEvents))
+		for _, event := range boundaryEvents {
+			if authIndex := strings.TrimSpace(event.AuthIndex); authIndex != "" {
+				if _, ok := seen[authIndex]; !ok {
+					authIndexes = append(authIndexes, authIndex)
+					seen[authIndex] = struct{}{}
+				}
+			}
+		}
+		boundaryIdentityLookup, err = loadAnalysisIdentityLookup(db, effectiveFilter.InstanceID, authIndexes)
+		if err != nil {
+			return nil, err
+		}
+	}
+	comparisonSeriesEnd := *effectiveFilter.EndTime
+	for _, event := range boundaryEvents {
+		if usageOverviewEventInsideWindow(event, fullStart, fullEnd) {
+			continue
+		}
+		if filter.ComparisonOnly {
+			if err := applyUsageEventToComparisonOnly(overview.Comparisons, event, boundaryIdentityLookup); err != nil {
+				return nil, err
+			}
+			if event.Timestamp.After(comparisonSeriesEnd) {
+				comparisonSeriesEnd = event.Timestamp
+			}
+		} else {
+			cost, available, err := usageOverviewStoredEventCost(event)
+			if err != nil {
+				return nil, err
+			}
+			applyUsageEventToOverviewSnapshot(overview.Usage, event)
+			applyUsageEventToOverview(overview, event, bucketByDay, cost, available)
+		}
+	}
+
+	if fullEnd.After(fullStart) {
+		// 短窗口的主序列和 snapshot 小时图必须保持小时粒度，不能因为内部包含完整天就压成 daily bucket。
+		fullDayStart, fullDayEnd := usageOverviewFullDayWindow(fullStart, fullEnd)
+		if !bucketByDay || !fullDayEnd.After(fullDayStart) {
+			if err := loadAndApplyUsageOverviewStats(overview, db, effectiveFilter, fullStart, fullEnd, "hourly", bucketByDay); err != nil {
+				return nil, err
+			}
+		} else {
+			// 长窗口中间的完整本地天用 daily stats，减少大量小时 row 累加。
+			if err := loadAndApplyUsageOverviewStats(overview, db, effectiveFilter, fullDayStart, fullDayEnd, "daily", bucketByDay); err != nil {
+				return nil, err
+			}
+
+			// 完整天两侧剩余的完整小时仍走 hourly stats，避免回退到大范围事件扫描。
+			for _, window := range []struct{ start, end time.Time }{{fullStart, fullDayStart}, {fullDayEnd, fullEnd}} {
+				if !window.end.After(window.start) {
+					continue
+				}
+				if err := loadAndApplyUsageOverviewStats(overview, db, effectiveFilter, window.start, window.end, "hourly", bucketByDay); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	// 保留 Overview 最新缓存语义；仅比较图时间轴覆盖本次实际计入的跨桶事件，不扩大查询。
+	if filter.ComparisonOnly && comparisonSeriesEnd.After(*effectiveFilter.EndTime) {
+		seriesFilter := effectiveFilter
+		seriesFilter.EndTime = &comparisonSeriesEnd
+		seriesFilter.EndExclusive = false
+		overview.Comparisons.Buckets = usageOverviewComparisonBuckets(seriesFilter, bucketByDay)
+	}
+	// 顶部 summary 和 series 始终使用本次精确筛选窗口。
+	if !filter.ComparisonOnly {
+		finalizeUsageOverview(overview)
+	}
+	return overview, nil
+}
+
+// usageOverviewQueryNow 返回本次 Overview 仓储查询使用的稳定当前时间。
+func usageOverviewQueryNow(filter dto.UsageQueryFilter) time.Time {
+	// 测试和上层调用可以显式传 QueryNow，确保边界调度不受真实时钟影响。
+	if filter.QueryNow != nil {
+		return timeutil.NormalizeStorageTime(*filter.QueryNow)
+	}
+	// 未显式传入时使用项目时区归一化后的当前时间，保持与 API range 解析同一时区语义。
+	return timeutil.NormalizeStorageTime(time.Now())
+}
+
+// usageOverviewEffectiveFilter 返回实际参与聚合的时间窗口。
+func usageOverviewEffectiveFilter(filter dto.UsageQueryFilter, queryNow time.Time) dto.UsageQueryFilter {
+	// 复制 filter，避免仓储内部为了压未来 end 修改调用方持有的时间指针。
+	effective := filter
+	// queryNow 已经是本次查询的统一当前时间，后续所有比较都围绕它展开。
+	queryNow = timeutil.NormalizeStorageTime(queryNow)
+	// StartTime 只做存储时区归一化，不主动移动左边界，避免改变用户选择的范围。
+	if filter.StartTime != nil {
+		start := timeutil.NormalizeStorageTime(*filter.StartTime)
+		effective.StartTime = &start
+	}
+	// EndTime 为空时保留空值；调用方已有必填校验，这里只负责轻量归一化。
+	if filter.EndTime == nil {
+		effective.QueryNow = &queryNow
+		return effective
+	}
+	// future end 只可能来自 today 或自定义当天结束，聚合时必须压到 queryNow。
+	end := timeutil.NormalizeStorageTime(*filter.EndTime)
+	if end.After(queryNow) {
+		end = queryNow
+	}
+	// QueryNow 一起写回 filter，后续 cache 覆盖判断复用同一个稳定时刻。
+	effective.EndTime = &end
+	effective.QueryNow = &queryNow
+	return effective
+}
+
+// usageOverviewCurrentRightBoundary 判断主查询右边界是否应该从缓存读到“现在之后已进入缓存的新事件”。
+func usageOverviewCurrentRightBoundary(filter dto.UsageQueryFilter, queryNow time.Time) bool {
+	// 滚动范围天然表示“截至当前”，不能被 API 层较早解析出的 end 截断。
+	if _, ok := timeutil.ParseUsageRollingRange(strings.TrimSpace(filter.Range)); ok {
+		return true
+	}
+	switch strings.TrimSpace(filter.Range) {
+	case "today":
+		return true
+	case "custom":
+		// 自定义范围只有结束时间落在 queryNow 之后时才代表当前进行中的当天查询。
+		if filter.EndTime == nil {
+			return false
+		}
+		return timeutil.NormalizeStorageTime(*filter.EndTime).After(timeutil.NormalizeStorageTime(queryNow))
+	default:
+		// yesterday 和历史自定义范围都必须按显式 end 截断。
+		return false
+	}
+}
+
+// usageOverviewFullHourWindow 返回查询窗口内部可安全使用小时 stats 的半开区间。
+func usageOverviewFullHourWindow(start, end time.Time) (time.Time, time.Time) {
+	start = timeutil.NormalizeStorageTime(start)
+	end = timeutil.NormalizeStorageTime(end)
+	fullStart := start.Truncate(time.Hour)
+	if !start.Equal(fullStart) {
+		fullStart = fullStart.Add(time.Hour)
+	}
+	fullEnd := end.Truncate(time.Hour)
+	if fullEnd.Before(fullStart) {
+		fullEnd = fullStart
+	}
+	return fullStart, fullEnd
+}
+
+// usageOverviewFullDayWindow 返回完整小时窗口内部可安全使用 daily stats 的本地天区间。
+func usageOverviewFullDayWindow(start, end time.Time) (time.Time, time.Time) {
+	start = timeutil.NormalizeStorageTime(start)
+	end = timeutil.NormalizeStorageTime(end)
+	startDay, _ := timeutil.DayBounds(timeutil.DateOf(start), start.Location())
+	endDay, _ := timeutil.DayBounds(timeutil.DateOf(end), end.Location())
+	fullStart := startDay.Start
+	if !start.Equal(fullStart) {
+		fullStart = startDay.End
+	}
+	fullEnd := endDay.Start
+	if fullEnd.Before(fullStart) {
+		fullEnd = fullStart
+	}
+	return fullStart, fullEnd
+}
+
+type usageOverviewRawEventWindow struct {
+	// start 是需要 raw event 补偿的左边界，始终按闭区间读取。
+	start time.Time
+	// end 是历史/DB 查询的右边界；currentRight=true 时 cache 读取不会用它截断。
+	end time.Time
+	// includeEnd 只描述 DB/历史窗口是否包含 end 这一刻。
+	includeEnd bool
+	// currentRight 表示这是当前范围的主查询右边界，需要用 EventsSince 读取最新缓存。
+	currentRight bool
+}
+
+// usageOverviewRawEventWindows 返回主 Overview 需要读取的 usage_events 窄边界；Request Health 由独立 Activity 查询负责。
+func usageOverviewRawEventWindows(filter dto.UsageQueryFilter, fullHourStart, fullHourEnd time.Time, currentRight bool) []usageOverviewRawEventWindow {
+	// Overview 必须已经解析出明确时间范围，否则无法计算边界补偿。
+	if filter.StartTime == nil || filter.EndTime == nil {
+		return nil
+	}
+	// 主查询窗口使用归一化后的存储时区，和 stats bucket 时间保持一致。
+	windowStart := timeutil.NormalizeStorageTime(*filter.StartTime)
+	windowEnd := timeutil.NormalizeStorageTime(*filter.EndTime)
+	// 最多只包含主查询左右两个窄边界。
+	windows := make([]usageOverviewRawEventWindow, 0, 2)
+	// 主查询边界需要保留 includeEnd/currentRight 语义。
+	windows = appendUsageOverviewRawEventBoundaryWindows(windows, windowStart, windowEnd, fullHourStart, fullHourEnd, !filter.EndExclusive, currentRight)
+	// 主查询左右边界可能接触或重叠，合并后避免重复读取 raw event。
+	return mergeUsageOverviewRawEventWindows(windows)
+}
+
+func appendUsageOverviewRawEventBoundaryWindows(windows []usageOverviewRawEventWindow, windowStart, windowEnd, coveredStart, coveredEnd time.Time, includeRightEnd bool, currentRightEnd bool) []usageOverviewRawEventWindow {
+	// 空窗口没有补偿意义。
+	if !windowStart.Before(windowEnd) {
+		return windows
+	}
+	// coveredStart 左侧无法由 stats 完整覆盖，需要 raw event 左边界补偿。
+	if windowStart.Before(coveredStart) {
+		// 左边界最多补到 coveredStart；如果整个查询都在 coveredStart 左侧，则补到 windowEnd。
+		leftEnd := coveredStart
+		if windowEnd.Before(leftEnd) {
+			leftEnd = windowEnd
+		}
+		// leftEnd 必须真正大于 windowStart，避免生成无意义半开窗口。
+		if windowStart.Before(leftEnd) {
+			windows = append(windows, usageOverviewRawEventWindow{
+				start: windowStart,
+				end:   leftEnd,
+				// 当整个主窗口都落在左边界时，它同时也是右边界，需要继承 includeEnd。
+				includeEnd: includeRightEnd && leftEnd.Equal(windowEnd),
+				// 当整个当前范围都落在左边界时，它也应使用 open-ended cache。
+				currentRight: currentRightEnd && leftEnd.Equal(windowEnd),
+			})
+		}
+	}
+	// coveredEnd 右侧无法由 stats 完整覆盖，需要 raw event 右边界补偿。
+	if !windowEnd.Before(coveredEnd) {
+		// 右边界从 coveredEnd 开始；如果 coveredEnd 在查询左侧，则从 windowStart 开始。
+		rightStart := coveredEnd
+		if rightStart.Before(windowStart) {
+			rightStart = windowStart
+		}
+		// 当前范围在整点结束时仍生成零宽右边界，用 EventsSince 承接 API 解析后的新事件。
+		if rightStart.Before(windowEnd) || (currentRightEnd && rightStart.Equal(windowEnd)) {
+			windows = append(windows, usageOverviewRawEventWindow{start: rightStart, end: windowEnd, includeEnd: includeRightEnd, currentRight: currentRightEnd})
+		}
+	}
+	return windows
+}
+
+func mergeUsageOverviewRawEventWindows(windows []usageOverviewRawEventWindow) []usageOverviewRawEventWindow {
+	// 0/1 个窗口不需要排序和合并。
+	if len(windows) < 2 {
+		return windows
+	}
+	// 先按 start 再按 end 排序，确保后续只需要线性合并。
+	sort.Slice(windows, func(i, j int) bool {
+		if windows[i].start.Equal(windows[j].start) {
+			return windows[i].end.Before(windows[j].end)
+		}
+		return windows[i].start.Before(windows[j].start)
+	})
+	// 复用原切片作为结果，减少边界调度分配。
+	merged := windows[:1]
+	for _, window := range windows[1:] {
+		// last 指向当前合并段，后续可能扩展它的 end 和语义标记。
+		last := &merged[len(merged)-1]
+		// 当前窗口和 last 完全不相交时，开启新的合并段。
+		if window.start.After(last.end) {
+			merged = append(merged, window)
+			continue
+		}
+		// 当前窗口向右扩展 last 时，end/includeEnd/currentRight 都取更靠右窗口的语义。
+		if window.end.After(last.end) {
+			last.end = window.end
+			last.includeEnd = window.includeEnd
+			last.currentRight = window.currentRight
+		} else if window.end.Equal(last.end) {
+			// end 相同时，任一来源要求闭区间或当前右边界，都需要保留下来。
+			last.includeEnd = last.includeEnd || window.includeEnd
+			last.currentRight = last.currentRight || window.currentRight
+		} else if window.currentRight {
+			// 当前窗口被 last 包含但携带 currentRight 时，也不能丢掉 open-ended 语义。
+			last.currentRight = true
+		}
+	}
+	return merged
+}
+
+// usageOverviewEventInsideWindow 判断事件是否已由某个 stats 窗口覆盖。
+func usageOverviewEventInsideWindow(event entities.UsageEvent, start, end time.Time) bool {
+	timestamp := timeutil.NormalizeStorageTime(event.Timestamp)
+	return !timestamp.Before(start) && timestamp.Before(end)
+}
+
+func usageAPIGroupKeyExcluded(apiGroupKey string, excludedAPIGroupKeys []string) bool {
+	for _, excludedAPIGroupKey := range excludedAPIGroupKeys {
+		if apiGroupKey == excludedAPIGroupKey {
+			return true
+		}
+	}
+	return false
+}
+
+// loadUsageOverviewRawEventWindowsWithFilter 只读取完整汇总桶之外的窄窗口；近期缓存完整覆盖（默认70分钟）时承接，其余回退数据库。
+// 两种来源均保留窗口右端是否包含及 API Key 筛选，费用列原样读取而不计价。
+func loadUsageOverviewRawEventWindowsWithFilter(db *gorm.DB, filter dto.UsageQueryFilter, windows []usageOverviewRawEventWindow, recentCache *UsageRecentEventCache) ([]entities.UsageEvent, error) {
+	// 所有边界事件先汇总到一个切片，后续统一补入 Overview 的 usage、summary 和 series。
+	events := make([]entities.UsageEvent, 0)
+	// queryNow 来自 filter.QueryNow 或当前项目时区时间，覆盖判断只用这个稳定时刻。
+	queryNow := usageOverviewQueryNow(filter)
+	for _, window := range windows {
+		// 缓存能覆盖该边界窗口时优先读取纯内存，避免最近边界再查 usage_events。
+		if usageOverviewRecentCacheCoversWindow(recentCache, window, queryNow) {
+			var cachedEvents []RecentUsageEvent
+			var ok bool
+			// 当前右边界使用 open-ended 读取，避免 API 解析 end 早于最新入缓存事件。
+			if window.currentRight {
+				cachedEvents, ok = recentCache.EventsSinceForInstance(filter.InstanceID, window.start, filter.APIGroupKey)
+			} else {
+				// 历史边界必须尊重 end/includeEnd，不能把结束后的事件算进来。
+				cachedEvents, ok = recentCache.EventsForInstance(filter.InstanceID, window.start, window.end, window.includeEnd, filter.APIGroupKey)
+			}
+			// ok=false 只表示缓存对象不可用；缓存为空也会 ok=true 并返回空切片。
+			if ok {
+				for _, cachedEvent := range cachedEvents {
+					if usageAPIGroupKeyExcluded(cachedEvent.APIGroupKey, filter.ExcludedAPIGroupKeys) || usageProviderExcluded(cachedEvent.Provider, filter.Providers) || usageProviderExcluded(cachedEvent.AuthIndex, filter.ProviderAuthIndexes) {
+						continue
+					}
+					// 下游聚合函数使用 entities.UsageEvent，这里把缓存投影转回最小实体。
+					events = append(events, recentUsageEventToEntity(cachedEvent))
+				}
+				// 当前窗口已由缓存承接，不再访问 DB。
+				continue
+			}
+		}
+		// 缓存不存在或窗口早于 70 分钟覆盖范围时，回到原来的窄边界 DB 查询。
+		windowEvents, err := loadUsageOverviewBoundaryEventRangeWithFilter(db, filter, window.start, window.end, window.includeEnd)
+		if err != nil {
+			return nil, err
+		}
+		// DB 结果和缓存结果统一追加，后续按 fullStart/fullEnd 去重。
+		events = append(events, windowEvents...)
+	}
+	return events, nil
+}
+
+// usageOverviewRecentCacheCoversWindow 判断某个边界窗口能否由最近事件缓存完整承接。
+func usageOverviewRecentCacheCoversWindow(recentCache *UsageRecentEventCache, window usageOverviewRawEventWindow, queryNow time.Time) bool {
+	// 没有缓存对象时只能走原有 DB 边界查询。
+	if recentCache == nil {
+		return false
+	}
+	// 窗口为空时不需要 DB；交给 cache 返回空结果，保持调用路径简单。
+	if window.end.Before(window.start) || (!window.includeEnd && window.end.Equal(window.start) && !window.currentRight) {
+		return true
+	}
+	// 覆盖起点由本次请求的 queryNow 推导，不读取 cache.now，避免请求过程中时间漂移。
+	coveredStart := timeutil.NormalizeStorageTime(queryNow).Add(-recentCache.Window())
+	// 只要边界窗口左端落在 70 分钟缓存内，就可以用纯缓存承接。
+	return !timeutil.NormalizeStorageTime(window.start).Before(coveredStart)
+}
+
+// loadUsageOverviewBoundaryEventRangeWithFilter 按单段时间及 Key 查库中已存边界费用，比较查询额外取身份键。
+func loadUsageOverviewBoundaryEventRangeWithFilter(db *gorm.DB, filter dto.UsageQueryFilter, start, end time.Time, includeEnd bool) ([]entities.UsageEvent, error) {
+	projection := usageOverviewBoundaryEventProjectionColumns
+	if filter.ComparisonOnly {
+		projection += ", auth_index"
+	}
+	return loadUsageOverviewEventRangeWithProjection(db, filter, start, end, includeEnd, projection)
+}
+
+func loadUsageOverviewRealtimeEventRangeWithFilter(db *gorm.DB, filter dto.UsageQueryFilter, start, end time.Time, includeEnd bool) ([]entities.UsageEvent, error) {
+	return loadUsageOverviewEventRangeWithProjection(db, filter, start, end, includeEnd, usageOverviewRealtimeEventProjectionColumns)
+}
+
+// loadUsageOverviewEventRangeWithProjection 按时区区段读取原有窄窗口，每段仍使用 timestamp 索引范围。
+func loadUsageOverviewEventRangeWithProjection(db *gorm.DB, filter dto.UsageQueryFilter, start, end time.Time, includeEnd bool, projection string) ([]entities.UsageEvent, error) {
+	reads := usageEventTimeReads(start, end, includeEnd)
+	if len(reads) == 0 {
+		return nil, nil
+	}
+	events := make([]entities.UsageEvent, 0)
+	for _, read := range reads {
+		query := read.query(db.Model(&entities.UsageEvent{}).Select(projection)).Order("timestamp asc")
+		if instanceID := strings.TrimSpace(filter.InstanceID); instanceID != "" {
+			query = query.Where("instance_id = ?", instanceID)
+		}
+		if apiGroupKey := strings.TrimSpace(filter.APIGroupKey); apiGroupKey != "" {
+			query = query.Where("api_group_key = ?", apiGroupKey)
+		}
+		if len(filter.ExcludedAPIGroupKeys) > 0 {
+			query = query.Where("api_group_key NOT IN ?", filter.ExcludedAPIGroupKeys)
+		}
+		query = applyUsageProviderScope(query, filter)
+		var rows []usageEventProjection
+		if err := query.Find(&rows).Error; err != nil {
+			return nil, fmt.Errorf("load usage overview boundary event range: %w", err)
+		}
+		for _, row := range rows {
+			event := usageEventProjectionToEntity(row)
+			if read.contains(event.Timestamp) {
+				events = append(events, event)
+			}
+		}
+	}
+	sort.SliceStable(events, func(i, j int) bool { return events[i].Timestamp.Before(events[j].Timestamp) })
+	return events, nil
+}
+
+// applyUsageOverviewStatToSummary 写入 summary 中不在 StatisticsSnapshot 里的 token/cost 字段。
+func applyUsageOverviewStatToSummary(overview *dto.UsageOverviewRecord, inputTokens, cacheReadTokens, cacheCreationTokens, reasoningTokens int64, cost float64) {
+	overview.Summary.InputTokens += inputTokens
+	overview.Summary.CacheReadTokens += cacheReadTokens
+	overview.Summary.CacheCreationTokens += cacheCreationTokens
+	overview.Summary.ReasoningTokens += reasoningTokens
+	overview.Summary.TotalCost += cost
+}
+
+// applyUsageOverviewStatToSnapshotTotals 复用 hourly/daily stats 的基础 totals 累计逻辑。
+func applyUsageOverviewStatToSnapshotTotals(snapshot *dto.StatisticsSnapshot, requestCount, successCount, failureCount, totalTokens int64) {
+	snapshot.TotalRequests += requestCount
+	snapshot.TotalTokens += totalTokens
+	snapshot.SuccessCount += successCount
+	snapshot.FailureCount += failureCount
+}
+
+// applyUsageOverviewStatToSeries 只累计主序列分子，派生指标在整个 bucket 完成后统一计算。
+func applyUsageOverviewStatToSeries(series *dto.UsageOverviewSeriesRecord, requestCount, inputTokens, cacheReadTokens, totalTokens int64, cost float64, bucketKey string) {
+	series.Requests[bucketKey] += requestCount
+	series.Tokens[bucketKey] += totalTokens
+	series.Cost[bucketKey] += cost
+	updateUsageOverviewSeriesCacheReadRate(series, bucketKey, inputTokens, cacheReadTokens)
+}
+
+const (
+	usageOverviewRealtimeBucketCount             = 30
+	usageOverviewRealtimeLatencyScatterMaxPoints = 1000
+)
+
+type usageOverviewRealtimeBucket struct {
+	failures            int64
+	tokenRequests       int64
+	cachedRequests      int64
+	outputTokens        int64
+	reasoningTokens     int64
+	bucketStart         time.Time
+	requests            int64
+	tokens              int64
+	inputTokens         int64
+	cacheReadTokens     int64
+	cacheCreationTokens int64
+	costUSD             float64
+	costAvailable       bool
+	latencyPairs        []usageOverviewRealtimeLatencyPair
+}
+
+type usageOverviewRealtimeLatencyPair struct {
+	timestamp time.Time
+	ttftMS    int64
+	latencyMS int64
+}
+
+type usageOverviewRealtimeTopAccumulator struct {
+	instanceID      string
+	key             string
+	label           string
+	tokens          int64
+	inputTokens     int64
+	cacheReadTokens int64
+	requests        int64
+	costUSD         float64
+	costAvailable   bool
+}
+
+type usageOverviewRealtimeEvent struct {
+	event                 entities.UsageEvent
+	identityFallbackKind  RecentUsageIdentityKind
+	identityFallbackLabel string
+}
+
+// buildUsageOverviewRealtime 从最近事件缓存聚合 Overview 下方实时图表；缓存对象不可用时回退到 usage_events 窄窗查询。
+func buildUsageOverviewRealtime(db *gorm.DB, filter dto.UsageQueryFilter, recentCache *UsageRecentEventCache) (dto.UsageOverviewRealtimeRecord, error) {
+	// window/span 由 15m/30m/60m 统一映射，前端所有 realtime 图共享同一窗口。
+	window, span := usageOverviewRealtimeWindow(filter.RealtimeWindow)
+	// 滑动聚合需要窗口左侧的少量预热 bucket，避免切换窗口时曲线从左边界重新爬坡。
+	aggregationWindow := usageOverviewRealtimeAggregationWindow(window)
+	aggregationBucketCount := usageOverviewRealtimeAggregationBucketCount(span, aggregationWindow)
+	warmupBucketCount := usageOverviewRealtimeWarmupBucketCount(aggregationBucketCount)
+	// 默认实时结束时间是当前项目时区时间，测试可以用 RealtimeEndTime 固定。
+	end := timeutil.NormalizeStorageTime(time.Now())
+	if filter.RealtimeEndTime != nil {
+		end = timeutil.NormalizeStorageTime(*filter.RealtimeEndTime)
+	}
+	// realtime 只看最近窗口，不受 Overview 顶部 range 影响。
+	start := end.Add(-window)
+	// readStart 只用于图表平滑预热；右侧 current usage 仍从 start 开始统计。
+	readStart := start.Add(-time.Duration(warmupBucketCount) * span)
+	// 所有 realtime 图表共用一次缓存读取，缓存对象不存在时再回退到 DB 窄窗查询。
+	events, cacheOK := loadUsageOverviewRealtimeEventsFromRecentCache(recentCache, filter, readStart, end)
+	if !cacheOK {
+		// 缓存对象不可用时，直接回退到 usage_events 的同窗口投影，不影响正常缓存命中语义。
+		dbEvents, err := loadUsageOverviewRealtimeEventsFromDB(db, filter, readStart, end)
+		if err != nil {
+			return dto.UsageOverviewRealtimeRecord{}, err
+		}
+		events = dbEvents
+	}
+
+	// 无论数据来源是缓存还是 DB，都先创建完整 bucket 骨架，前端渲染结构保持一致。
+	buckets := newUsageOverviewRealtimeBuckets(readStart, span, usageOverviewRealtimeBucketCount+warmupBucketCount)
+	// 只有 current usage 的 Credential / AI Provider 展示名需要身份表补全，隐藏预热事件不参与当前占比。
+	authIndexes := collectRealtimeAuthIndexes(events, start)
+	identityLookup, err := loadAnalysisIdentityLookup(db, filter.InstanceID, authIndexes)
+	if err != nil {
+		return dto.UsageOverviewRealtimeRecord{}, err
+	}
+	// 四个当前用量维度共用 accumulator，按 token 占比输出 Top5+Other。
+	modelUsage := map[string]*usageOverviewRealtimeTopAccumulator{}
+	apiKeyUsage := map[string]*usageOverviewRealtimeTopAccumulator{}
+	credentialUsage := map[string]*usageOverviewRealtimeTopAccumulator{}
+	aiProviderUsage := map[string]*usageOverviewRealtimeTopAccumulator{}
+	modelSpeed := newRealtimeModelSpeed(start, end, cacheOK)
+
+	for _, realtimeEvent := range events {
+		// 缓存事件已经是最小投影，这里转回 UsageEvent 复用已存金额、Token 和请求统计处理。
+		event := realtimeEvent.event
+		// bucket index 基于 realtime 窗口 start 和固定 span 计算。
+		timestamp := timeutil.NormalizeStorageTime(event.Timestamp)
+		index := usageOverviewRealtimeBucketIndex(timestamp, readStart, span, len(buckets))
+		if index < 0 {
+			continue
+		}
+		// visibleEvent 控制当前占比统计范围，避免预热事件进入当前窗口语义。
+		visibleEvent := !timestamp.Before(start)
+		if cacheOK && visibleEvent && timestamp.Before(end) {
+			modelSpeed.add(event, timestamp)
+		}
+		// 请求水平包含成功和失败请求。
+		bucket := &buckets[index]
+		bucket.requests++
+		if event.Failed {
+			bucket.failures++
+		}
+		if visibleEvent {
+			// current usage 的请求数同样包含成功和失败，token 后续只由成功请求累计。
+			applyUsageOverviewRealtimeRequest(realtimeEvent, modelUsage, apiKeyUsage, credentialUsage, aiProviderUsage, identityLookup)
+		}
+		if !event.Failed && usageEventGenerateEnabled(event.Generate) && event.TTFTMS != nil && *event.TTFTMS > 0 && event.LatencyMS > 0 {
+			// 散点保留同一有效请求的 TTFT 和总耗时，预热事件不计入可见窗口。
+			if visibleEvent {
+				bucket.latencyPairs = append(bucket.latencyPairs, usageOverviewRealtimeLatencyPair{timestamp: timestamp, ttftMS: *event.TTFTMS, latencyMS: event.LatencyMS})
+			}
+		}
+		// 失败或无 token 的请求不参与 token velocity/cache/current token share。
+		if event.Failed || event.TotalTokens <= 0 {
+			continue
+		}
+
+		// 实时费用与 Token 使用同一成功且非零 Token 集合，直接读取事件已存金额。
+		cost, costAvailable, err := usageOverviewStoredEventCost(event)
+		if err != nil {
+			return dto.UsageOverviewRealtimeRecord{}, err
+		}
+		// token velocity/cache level 都从同一个 bucket accumulator 派生。
+		bucket.tokenRequests++
+		if event.CacheReadTokens > 0 {
+			bucket.cachedRequests++
+		}
+		bucket.outputTokens += event.OutputTokens
+		bucket.reasoningTokens += event.ReasoningTokens
+		bucket.tokens += event.TotalTokens
+		bucket.inputTokens += event.InputTokens
+		bucket.cacheReadTokens += event.CacheReadTokens
+		bucket.cacheCreationTokens += event.CacheCreationTokens
+		bucket.costUSD += cost
+		if !costAvailable {
+			bucket.costAvailable = false
+		}
+		if visibleEvent {
+			// current usage 的 token 占比只统计有 token 的成功请求。
+			applyUsageOverviewRealtimeTokenUsage(realtimeEvent, cost, costAvailable, modelUsage, apiKeyUsage, credentialUsage, aiProviderUsage, identityLookup)
+		}
+	}
+
+	// 最后统一把 bucket、percentile 和当前用量 accumulator 映射成 API DTO。
+	result := finalizeUsageOverviewRealtime(window, span, start, end, buckets, warmupBucketCount, modelUsage, apiKeyUsage, credentialUsage, aiProviderUsage)
+	result.ModelSpeed = modelSpeed.finalize(modelUsage)
+	return result, nil
+}
+
+func usageEventGenerateEnabled(generate *bool) bool {
+	return generate == nil || *generate
+}
+
+func usageOverviewRealtimeWindow(value string) (time.Duration, time.Duration) {
+	switch strings.TrimSpace(value) {
+	case "15m":
+		return 15 * time.Minute, 30 * time.Second
+	case "30m":
+		return 30 * time.Minute, time.Minute
+	case "60m":
+		return 60 * time.Minute, 120 * time.Second
+	default:
+		return 15 * time.Minute, 30 * time.Second
+	}
+}
+
+func usageOverviewRealtimeWindowLabel(window time.Duration) string {
+	switch window {
+	case 15 * time.Minute:
+		return "15m"
+	case 30 * time.Minute:
+		return "30m"
+	case 60 * time.Minute:
+		return "60m"
+	default:
+		return "15m"
+	}
+}
+
+func usageOverviewRealtimeAggregationWindow(window time.Duration) time.Duration {
+	switch window {
+	case 15 * time.Minute:
+		return 3 * time.Minute
+	case 30 * time.Minute:
+		return 5 * time.Minute
+	case 60 * time.Minute:
+		return 10 * time.Minute
+	default:
+		return 3 * time.Minute
+	}
+}
+
+func usageOverviewRealtimeAggregationBucketCount(span, aggregationWindow time.Duration) int {
+	if span <= 0 || aggregationWindow <= 0 {
+		return 1
+	}
+	count := int(aggregationWindow / span)
+	if aggregationWindow%span != 0 {
+		count++
+	}
+	if count < 1 {
+		return 1
+	}
+	return count
+}
+
+func usageOverviewRealtimeWarmupBucketCount(aggregationBucketCount int) int {
+	// 当前 bucket 本身也属于滑动窗口，所以只需要补前面的 N-1 个隐藏 bucket。
+	if aggregationBucketCount <= 1 {
+		return 0
+	}
+	return aggregationBucketCount - 1
+}
+
+func loadUsageOverviewRealtimeEventsFromRecentCache(recentCache *UsageRecentEventCache, filter dto.UsageQueryFilter, start, end time.Time) ([]usageOverviewRealtimeEvent, bool) {
+	// realtime 的缓存对象为空时，调用方会回退到 usage_events 查询。
+	if recentCache == nil {
+		return nil, false
+	}
+	cachedEvents, ok := recentCache.EventsForInstance(filter.InstanceID, start, end, false, filter.APIGroupKey)
+	if !ok {
+		return nil, false
+	}
+	// 保留 fallback kind/label，后续 identity lookup 找不到时仍能展示 source/provider。
+	events := make([]usageOverviewRealtimeEvent, 0, len(cachedEvents))
+	for _, cachedEvent := range cachedEvents {
+		if usageAPIGroupKeyExcluded(cachedEvent.APIGroupKey, filter.ExcludedAPIGroupKeys) || usageProviderExcluded(cachedEvent.Provider, filter.Providers) || usageProviderExcluded(cachedEvent.AuthIndex, filter.ProviderAuthIndexes) {
+			continue
+		}
+		events = append(events, usageOverviewRealtimeEvent{
+			event:                 recentUsageEventToEntity(cachedEvent),
+			identityFallbackKind:  cachedEvent.IdentityFallbackKind,
+			identityFallbackLabel: cachedEvent.IdentityFallbackLabel,
+		})
+	}
+	return events, true
+}
+
+// loadUsageOverviewRealtimeEventsFromDB 在最近事件缓存完全不可用时，使用 usage_events 窄窗兜底。
+func loadUsageOverviewRealtimeEventsFromDB(db *gorm.DB, filter dto.UsageQueryFilter, start, end time.Time) ([]usageOverviewRealtimeEvent, error) {
+	// 兜底查询仍然只读实时窗口，不扩大成 Overview 的大范围扫描。
+	rows, err := loadUsageOverviewRealtimeEventRangeWithFilter(db, filter, start, end, false)
+	if err != nil {
+		return nil, err
+	}
+	events := make([]usageOverviewRealtimeEvent, 0, len(rows))
+	for _, row := range rows {
+		// DB 兜底也要预计算 fallback label，保证身份表缺失时展示一致。
+		identityKind, fallbackLabel := usageRecentIdentityFallback(row.AuthType, row.Source, row.Provider)
+		events = append(events, usageOverviewRealtimeEvent{
+			event:                 row,
+			identityFallbackKind:  identityKind,
+			identityFallbackLabel: fallbackLabel,
+		})
+	}
+	return events, nil
+}
+
+func newUsageOverviewRealtimeBuckets(start time.Time, span time.Duration, count int) []usageOverviewRealtimeBucket {
+	// 内部 bucket 可以包含隐藏预热段，最终响应只输出固定 30 个可见 bucket。
+	buckets := make([]usageOverviewRealtimeBucket, count)
+	for index := range buckets {
+		// 每个 bucket 默认 costAvailable=true，只有遇到缺价格事件才翻转。
+		buckets[index] = usageOverviewRealtimeBucket{
+			bucketStart:   start.Add(time.Duration(index) * span),
+			costAvailable: true,
+		}
+	}
+	return buckets
+}
+
+func usageOverviewRealtimeBucketIndex(timestamp, start time.Time, span time.Duration, bucketCount int) int {
+	// 读取范围左侧的事件不进入 realtime 图表。
+	if timestamp.Before(start) {
+		return -1
+	}
+	// 通过时间差除以 bucket span 定位内部 bucket 索引。
+	index := int(timestamp.Sub(start) / span)
+	if index < 0 {
+		return -1
+	}
+	// 边界上的极小漂移夹到最后一个 bucket，避免数组越界。
+	if index >= bucketCount {
+		return bucketCount - 1
+	}
+	return index
+}
+
+func collectRealtimeAuthIndexes(events []usageOverviewRealtimeEvent, visibleStart time.Time) []string {
+	// usage_identities 查询只需要 auth_index，先去重减少 IN 参数数量。
+	seen := map[string]struct{}{}
+	result := make([]string, 0, len(events))
+	for _, realtimeEvent := range events {
+		// 预热事件只参与曲线平滑，不参与 current usage，因此无需查询身份展示名。
+		if timeutil.NormalizeStorageTime(realtimeEvent.event.Timestamp).Before(visibleStart) {
+			continue
+		}
+		// 空 auth_index 无法关联身份表，后续走 fallback。
+		authIndex := strings.TrimSpace(realtimeEvent.event.AuthIndex)
+		if authIndex == "" {
+			continue
+		}
+		// 同一 auth_index 可存在于多个 instance；只去重相同复合身份。
+		identityKey := analysisIdentityKey(realtimeEvent.event.InstanceID, authIndex)
+		if _, ok := seen[identityKey]; ok {
+			continue
+		}
+		seen[identityKey] = struct{}{}
+		result = append(result, authIndex)
+	}
+	return result
+}
+
+func applyUsageOverviewRealtimeRequest(realtimeEvent usageOverviewRealtimeEvent, modelUsage, apiKeyUsage, credentialUsage, aiProviderUsage map[string]*usageOverviewRealtimeTopAccumulator, identityLookup analysisIdentityLookup) {
+	event := realtimeEvent.event
+	// 模型维度的请求数不区分成功失败。
+	modelKey := normalizeUsageOverviewDimension(event.Model)
+	applyUsageOverviewRealtimeRequestToTotals(modelUsage, modelKey, "", modelKey, modelKey)
+	// API Key 维度使用 api_group_key，KeyOverview 前端会隐藏这个 tab。
+	applyUsageOverviewRealtimeRequestToTotals(apiKeyUsage, usageOverviewRealtimeAPIKeyScope(event.InstanceID, event.APIGroupKey), event.InstanceID, normalizeUsageOverviewDimension(event.APIGroupKey), normalizeUsageOverviewDimension(event.APIGroupKey))
+	// Credential / AI Provider 维度先走身份表，缺失时再用缓存 fallback。
+	applyUsageOverviewRealtimeIdentityRequest(realtimeEvent, credentialUsage, aiProviderUsage, identityLookup)
+}
+
+func applyUsageOverviewRealtimeRequestToTotals(totals map[string]*usageOverviewRealtimeTopAccumulator, key, instanceID, publicKey, label string) {
+	// 获取或创建 Top accumulator，保证 requests/tokens 累计到同一对象。
+	item := usageOverviewRealtimeTopItem(totals, key, instanceID, publicKey, label)
+	item.requests++
+}
+
+func applyUsageOverviewRealtimeTokenUsage(realtimeEvent usageOverviewRealtimeEvent, cost float64, costAvailable bool, modelUsage, apiKeyUsage, credentialUsage, aiProviderUsage map[string]*usageOverviewRealtimeTopAccumulator, identityLookup analysisIdentityLookup) {
+	event := realtimeEvent.event
+	// token share 的模型维度只统计成功且有 token 的请求。
+	modelKey := normalizeUsageOverviewDimension(event.Model)
+	applyUsageOverviewRealtimeTokenUsageToTotals(modelUsage, modelKey, "", modelKey, modelKey, &event, cost, costAvailable)
+	// The API Key dimension of token share is aggregated by api_group_key as well.
+	applyUsageOverviewRealtimeTokenUsageToTotals(apiKeyUsage, usageOverviewRealtimeAPIKeyScope(event.InstanceID, event.APIGroupKey), event.InstanceID, normalizeUsageOverviewDimension(event.APIGroupKey), normalizeUsageOverviewDimension(event.APIGroupKey), &event, cost, costAvailable)
+	// 身份维度 token 聚合保持和请求数相同的身份解析策略。
+	applyUsageOverviewRealtimeIdentityTokenUsage(realtimeEvent, credentialUsage, aiProviderUsage, identityLookup, cost, costAvailable)
+}
+
+func applyUsageOverviewRealtimeTokenUsageToTotals(totals map[string]*usageOverviewRealtimeTopAccumulator, key, instanceID, publicKey, label string, event *entities.UsageEvent, cost float64, costAvailable bool) {
+	// Token and cache-rate totals for one key share the same accumulator and the same successful-request cost set.
+	item := usageOverviewRealtimeTopItem(totals, key, instanceID, publicKey, label)
+	item.tokens += event.TotalTokens
+	item.inputTokens += event.InputTokens
+	item.cacheReadTokens += event.CacheReadTokens
+	item.costUSD += cost
+	if !costAvailable {
+		item.costAvailable = false
+	}
+}
+
+func usageOverviewRealtimeAPIKeyScope(instanceID, apiGroupKey string) string {
+	return analysisIdentityKey(instanceID, normalizeUsageOverviewDimension(apiGroupKey))
+}
+
+func usageOverviewRealtimeTopItem(totals map[string]*usageOverviewRealtimeTopAccumulator, key, instanceID, publicKey, label string) *usageOverviewRealtimeTopAccumulator {
+	// key 已存在时直接复用，避免重复 item 影响 Top5 排序。
+	item, ok := totals[key]
+	if !ok {
+		// 新 item 默认 costAvailable=true，遇到缺价格事件时再置 false。
+		item = &usageOverviewRealtimeTopAccumulator{instanceID: instanceID, key: publicKey, label: label, costAvailable: true}
+		totals[key] = item
+	}
+	return item
+}
+
+func applyUsageOverviewRealtimeIdentityRequest(realtimeEvent usageOverviewRealtimeEvent, credentialUsage, aiProviderUsage map[string]*usageOverviewRealtimeTopAccumulator, identityLookup analysisIdentityLookup) {
+	event := realtimeEvent.event
+	// 一条事件最多归属 Credential 或 AI Provider 其中一个身份维度。
+	credential, aiProvider := usageOverviewRealtimeIdentityTargets(realtimeEvent, identityLookup)
+	if credential != nil {
+		applyUsageOverviewRealtimeRequestToTotals(credentialUsage, analysisIdentityKey(event.InstanceID, credential.identity), event.InstanceID, credential.identity, credential.label)
+	}
+	if aiProvider != nil {
+		applyUsageOverviewRealtimeRequestToTotals(aiProviderUsage, analysisIdentityKey(event.InstanceID, aiProvider.identity), event.InstanceID, aiProvider.identity, aiProvider.label)
+	}
+}
+
+func applyUsageOverviewRealtimeIdentityTokenUsage(realtimeEvent usageOverviewRealtimeEvent, credentialUsage, aiProviderUsage map[string]*usageOverviewRealtimeTopAccumulator, identityLookup analysisIdentityLookup, cost float64, costAvailable bool) {
+	event := realtimeEvent.event
+	// token 累计使用和 request 累计相同的身份解析结果，避免两类统计对不上。
+	credential, aiProvider := usageOverviewRealtimeIdentityTargets(realtimeEvent, identityLookup)
+	if credential != nil {
+		applyUsageOverviewRealtimeTokenUsageToTotals(credentialUsage, analysisIdentityKey(event.InstanceID, credential.identity), event.InstanceID, credential.identity, credential.label, &event, cost, costAvailable)
+	}
+	if aiProvider != nil {
+		applyUsageOverviewRealtimeTokenUsageToTotals(aiProviderUsage, analysisIdentityKey(event.InstanceID, aiProvider.identity), event.InstanceID, aiProvider.identity, aiProvider.label, &event, cost, costAvailable)
+	}
+}
+
+func usageOverviewRealtimeIdentityTargets(realtimeEvent usageOverviewRealtimeEvent, identityLookup analysisIdentityLookup) (*analysisIdentityInfo, *analysisIdentityInfo) {
+	event := realtimeEvent.event
+	// 优先用 auth_index 查 usage_identities，保证展示名和凭证页面一致。
+	authIndex := strings.TrimSpace(event.AuthIndex)
+	if authIndex != "" {
+		if info, ok := identityLookup[entities.UsageIdentityAuthTypeCredential][analysisIdentityKey(realtimeEvent.event.InstanceID, authIndex)]; ok {
+			return &info, nil
+		}
+		if info, ok := identityLookup[entities.UsageIdentityAuthTypeAIProvider][analysisIdentityKey(realtimeEvent.event.InstanceID, authIndex)]; ok {
+			return nil, &info
+		}
+	}
+	// 身份表找不到时，使用缓存里预先保存的 source/provider fallback。
+	fallbackLabel := strings.TrimSpace(realtimeEvent.identityFallbackLabel)
+	fallbackKey := authIndex
+	if fallbackKey == "" {
+		fallbackKey = fallbackLabel
+	}
+	if fallbackKey == "" {
+		return nil, nil
+	}
+	if fallbackLabel == "" {
+		fallbackLabel = fallbackKey
+	}
+	// fallback 的 key/label 都为空时，说明没有可展示的身份维度。
+	fallback := analysisIdentityInfo{identity: fallbackKey, label: fallbackLabel}
+	switch realtimeEvent.identityFallbackKind {
+	case RecentUsageIdentityCredential:
+		return &fallback, nil
+	case RecentUsageIdentityAIProvider:
+		return nil, &fallback
+	default:
+		return nil, nil
+	}
+}
+
+func aggregateUsageOverviewRealtimeBucket(buckets []usageOverviewRealtimeBucket, index, bucketCount int) usageOverviewRealtimeBucket {
+	if index < 0 || index >= len(buckets) {
+		return usageOverviewRealtimeBucket{costAvailable: true}
+	}
+	start := index - bucketCount + 1
+	if start < 0 {
+		start = 0
+	}
+	// 实时图使用滑动窗口聚合，避免低频请求在单个小桶里被放大成尖峰。
+	aggregated := usageOverviewRealtimeBucket{
+		bucketStart:   buckets[index].bucketStart,
+		costAvailable: true,
+	}
+	for bucketIndex := start; bucketIndex <= index; bucketIndex++ {
+		bucket := buckets[bucketIndex]
+		aggregated.requests += bucket.requests
+		aggregated.tokens += bucket.tokens
+		aggregated.inputTokens += bucket.inputTokens
+		aggregated.cacheReadTokens += bucket.cacheReadTokens
+		aggregated.cacheCreationTokens += bucket.cacheCreationTokens
+		aggregated.costUSD += bucket.costUSD
+		if !bucket.costAvailable {
+			aggregated.costAvailable = false
+		}
+	}
+	return aggregated
+}
+
+func finalizeUsageOverviewRealtime(window, span time.Duration, windowStart, windowEnd time.Time, buckets []usageOverviewRealtimeBucket, visibleStartIndex int, modelUsage, apiKeyUsage, credentialUsage, aiProviderUsage map[string]*usageOverviewRealtimeTopAccumulator) dto.UsageOverviewRealtimeRecord {
+	visibleBucketCount := len(buckets) - visibleStartIndex
+	tokenVelocity := make([]dto.RealtimeTokenVelocityPointRecord, 0, visibleBucketCount)
+	requestLevel := make([]dto.RealtimeRequestLevelPointRecord, 0, visibleBucketCount)
+	cacheLevel := make([]dto.RealtimeCacheLevelPointRecord, 0, visibleBucketCount)
+	aggregationWindow := usageOverviewRealtimeAggregationWindow(window)
+	aggregationBucketCount := usageOverviewRealtimeAggregationBucketCount(span, aggregationWindow)
+	aggregationMinutes := aggregationWindow.Minutes()
+	for index := visibleStartIndex; index < len(buckets); index++ {
+		rollingBucket := aggregateUsageOverviewRealtimeBucket(buckets, index, aggregationBucketCount)
+		bucketKey := timeutil.FormatStorageTime(rollingBucket.bucketStart)
+		tokenVelocity = append(tokenVelocity, dto.RealtimeTokenVelocityPointRecord{
+			Bucket:          bucketKey,
+			TokensPerMinute: float64(rollingBucket.tokens) / aggregationMinutes,
+			Tokens:          rollingBucket.tokens,
+			CostUSD:         usageOverviewRealtimeCostPtr(rollingBucket.costUSD, rollingBucket.costAvailable),
+		})
+		requestLevel = append(requestLevel, dto.RealtimeRequestLevelPointRecord{
+			Bucket:            bucketKey,
+			RequestsPerMinute: float64(rollingBucket.requests) / aggregationMinutes,
+			Requests:          rollingBucket.requests,
+		})
+		cacheLevel = append(cacheLevel, dto.RealtimeCacheLevelPointRecord{
+			Bucket:              bucketKey,
+			CacheReadRate:       usageOverviewRealtimeCacheReadRate(rollingBucket.cacheReadTokens, rollingBucket.inputTokens),
+			CacheReadTokens:     rollingBucket.cacheReadTokens,
+			CacheCreationTokens: rollingBucket.cacheCreationTokens,
+			InputTokens:         rollingBucket.inputTokens,
+		})
+	}
+	latencyScatter := buildUsageOverviewRealtimeLatencyScatter(buckets[visibleStartIndex:])
+	return dto.UsageOverviewRealtimeRecord{
+		Insights:       buildRealtimeInsights(buckets[visibleStartIndex:]),
+		Window:         usageOverviewRealtimeWindowLabel(window),
+		BucketSeconds:  int64(span / time.Second),
+		WindowStart:    windowStart,
+		WindowEnd:      windowEnd,
+		TokenVelocity:  tokenVelocity,
+		LatencyScatter: latencyScatter,
+		CurrentUsage: dto.RealtimeCurrentUsageRecord{
+			Models:      finalizeUsageOverviewRealtimeTopItems(modelUsage),
+			APIKeys:     finalizeUsageOverviewRealtimeTopItems(apiKeyUsage),
+			Credentials: finalizeUsageOverviewRealtimeTopItems(credentialUsage),
+			AIProviders: finalizeUsageOverviewRealtimeTopItems(aiProviderUsage),
+		},
+		RequestLevel: requestLevel,
+		CacheLevel:   cacheLevel,
+	}
+}
+
+func buildUsageOverviewRealtimeLatencyScatter(buckets []usageOverviewRealtimeBucket) dto.RealtimeLatencyScatterRecord {
+	scatter := dto.RealtimeLatencyScatterRecord{Points: []dto.RealtimeLatencyScatterPointRecord{}}
+	var pairs []usageOverviewRealtimeLatencyPair
+	for _, bucket := range buckets {
+		pairs = append(pairs, bucket.latencyPairs...)
+	}
+	if len(pairs) == 0 {
+		return scatter
+	}
+	scatter.TotalPoints = int64(len(pairs))
+	ttftValues := make([]int64, 0, len(pairs))
+	latencyValues := make([]int64, 0, len(pairs))
+	for _, pair := range pairs {
+		ttftValues = append(ttftValues, pair.ttftMS)
+		latencyValues = append(latencyValues, pair.latencyMS)
+		scatter.MaxTTFTMS = max(scatter.MaxTTFTMS, pair.ttftMS)
+		scatter.MaxLatencyMS = max(scatter.MaxLatencyMS, pair.latencyMS)
+	}
+	sort.Slice(ttftValues, func(i, j int) bool { return ttftValues[i] < ttftValues[j] })
+	sort.Slice(latencyValues, func(i, j int) bool { return latencyValues[i] < latencyValues[j] })
+	scatter.P95TTFTMS = *usageOverviewRealtimeSortedPercentile(ttftValues, 0.95)
+	scatter.P95LatencyMS = *usageOverviewRealtimeSortedPercentile(latencyValues, 0.95)
+	if len(pairs) > usageOverviewRealtimeLatencyScatterMaxPoints {
+		// 先对请求配对排序，再按时间段选真实请求；不能分别抽样两个指标后拼接。
+		sort.SliceStable(pairs, func(i, j int) bool {
+			if !pairs[i].timestamp.Equal(pairs[j].timestamp) {
+				return pairs[i].timestamp.Before(pairs[j].timestamp)
+			}
+			if pairs[i].ttftMS != pairs[j].ttftMS {
+				return pairs[i].ttftMS < pairs[j].ttftMS
+			}
+			return pairs[i].latencyMS < pairs[j].latencyMS
+		})
+		sampled := make([]usageOverviewRealtimeLatencyPair, 0, usageOverviewRealtimeLatencyScatterMaxPoints)
+		for index := 0; index < usageOverviewRealtimeLatencyScatterMaxPoints; index++ {
+			start, end := usageOverviewRealtimeScatterPointRange(index, len(pairs), usageOverviewRealtimeLatencyScatterMaxPoints)
+			sampled = append(sampled, pairs[start+(end-start)/2])
+		}
+		pairs = sampled
+	}
+	for _, pair := range pairs {
+		scatter.Points = append(scatter.Points, dto.RealtimeLatencyScatterPointRecord{TTFTMS: pair.ttftMS, LatencyMS: pair.latencyMS})
+	}
+	return scatter
+}
+
+func usageOverviewRealtimeScatterPointRange(index, pointCount, maxPoints int) (int, int) {
+	if maxPoints <= 0 {
+		return 0, 0
+	}
+	start := int(int64(index) * int64(pointCount) / int64(maxPoints))
+	end := int(int64(index+1) * int64(pointCount) / int64(maxPoints))
+	return start, end
+}
+
+func usageOverviewRealtimeCostPtr(cost float64, available bool) *float64 {
+	if !available {
+		return nil
+	}
+	value := cost
+	return &value
+}
+
+func usageOverviewRealtimeCacheReadRate(cacheReadTokens, inputTokens int64) *float64 {
+	if inputTokens <= 0 {
+		return nil
+	}
+	value := (float64(cacheReadTokens) / float64(inputTokens)) * 100
+	return &value
+}
+
+func usageOverviewRealtimeSortedPercentile(sorted []int64, percentile float64) *int64 {
+	if len(sorted) == 0 {
+		return nil
+	}
+	index := int(math.Ceil(percentile*float64(len(sorted)))) - 1
+	if index < 0 {
+		index = 0
+	}
+	if index >= len(sorted) {
+		index = len(sorted) - 1
+	}
+	value := sorted[index]
+	return &value
+}
+
+func finalizeUsageOverviewRealtimeTopItems(totals map[string]*usageOverviewRealtimeTopAccumulator) []dto.RealtimeUsageTopItemRecord {
+	items := make([]*usageOverviewRealtimeTopAccumulator, 0, len(totals))
+	totalTokens := int64(0)
+	for _, item := range totals {
+		if item.tokens <= 0 {
+			continue
+		}
+		items = append(items, item)
+		totalTokens += item.tokens
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].tokens == items[j].tokens {
+			return items[i].key < items[j].key
+		}
+		return items[i].tokens > items[j].tokens
+	})
+	if len(items) > 5 {
+		// 第六项保留余项的原始统计口径，费用有任一未知时仍保持未知。
+		other := &usageOverviewRealtimeTopAccumulator{key: dto.RealtimeUsageOtherKey, label: "Other", costAvailable: true}
+		for _, item := range items[5:] {
+			other.tokens += item.tokens
+			other.inputTokens += item.inputTokens
+			other.cacheReadTokens += item.cacheReadTokens
+			other.requests += item.requests
+			other.costUSD += item.costUSD
+			if !item.costAvailable {
+				other.costAvailable = false
+			}
+		}
+		items = append(items[:5], other)
+	}
+	result := make([]dto.RealtimeUsageTopItemRecord, 0, len(items))
+	for _, item := range items {
+		share := 0.0
+		if totalTokens > 0 {
+			share = (float64(item.tokens) / float64(totalTokens)) * 100
+		}
+		result = append(result, dto.RealtimeUsageTopItemRecord{
+			InstanceID:      item.instanceID,
+			Key:             item.key,
+			Label:           item.label,
+			Tokens:          item.tokens,
+			InputTokens:     item.inputTokens,
+			CacheReadTokens: item.cacheReadTokens,
+			Requests:        item.requests,
+			CostUSD:         usageOverviewRealtimeCostPtr(item.costUSD, item.costAvailable),
+			Share:           share,
+		})
+	}
+	return result
+}
+
+// applyUsageEventToOverviewSnapshot 把边界 raw event 累计到 Overview 基础 usage 统计。
+func applyUsageEventToOverviewSnapshot(snapshot *dto.StatisticsSnapshot, event entities.UsageEvent) {
+	snapshot.TotalRequests++
+	snapshot.TotalTokens += event.TotalTokens
+	if event.Failed {
+		snapshot.FailureCount++
+	} else {
+		snapshot.SuccessCount++
+	}
+}
+
+// newUsageOverviewSeriesRecord 初始化 Overview 趋势序列中的所有指标 map。
+func newUsageOverviewSeriesRecord() dto.UsageOverviewSeriesRecord {
+	return dto.UsageOverviewSeriesRecord{
+		Requests:                 map[string]int64{},
+		Tokens:                   map[string]int64{},
+		RPM:                      map[string]float64{},
+		TPM:                      map[string]float64{},
+		Cost:                     map[string]float64{},
+		CacheReadRate:            map[string]*float64{},
+		CacheReadRateInputTokens: map[string]int64{},
+		CacheReadRateReadTokens:  map[string]int64{},
+	}
+}
+
+// applyUsageEventToOverviewSeries 把单条事件写入主序列。
+func applyUsageEventToOverviewSeries(series *dto.UsageOverviewSeriesRecord, event entities.UsageEvent, cost float64, bucketKey string) {
+	// 主序列按 bucket 累计请求、token、成本，派生值在 finalize 阶段一次生成。
+	series.Requests[bucketKey]++
+	series.Tokens[bucketKey] += event.TotalTokens
+	series.Cost[bucketKey] += cost
+	updateUsageOverviewSeriesCacheReadRate(series, bucketKey, event.InputTokens, event.CacheReadTokens)
+}
+
+// applyUsageEventToOverview 只合并窄边界原始事件的已存费用及原 Token／请求口径。
+func applyUsageEventToOverview(overview *dto.UsageOverviewRecord, event entities.UsageEvent, bucketByDay bool, cost float64, costAvailable bool) {
+	overview.Summary.InputTokens += event.InputTokens
+	overview.Summary.CacheReadTokens += event.CacheReadTokens
+	overview.Summary.CacheCreationTokens += event.CacheCreationTokens
+	overview.Summary.ReasoningTokens += event.ReasoningTokens
+	if !costAvailable {
+		overview.Summary.CostAvailable = false
+	}
+	overview.Summary.TotalCost += cost
+
+	// 主序列使用页面当前粒度，缓存率同桶累计后即时刷新。
+	bucketKey := usageOverviewBucket(timeutil.NormalizeStorageTime(event.Timestamp), bucketByDay)
+	applyUsageEventToOverviewSeries(&overview.Series, event, cost, bucketKey)
+}
+
+func updateUsageOverviewSeriesCacheReadRate(series *dto.UsageOverviewSeriesRecord, bucketKey string, inputTokens, cacheReadTokens int64) {
+	series.CacheReadRateInputTokens[bucketKey] += inputTokens
+	series.CacheReadRateReadTokens[bucketKey] += cacheReadTokens
+}
+
+// finalizeUsageOverview 从累计后的 usage 数据反推顶部 summary 派生指标。
+func finalizeUsageOverview(overview *dto.UsageOverviewRecord) {
+	finalizeUsageOverviewSeries(&overview.Series)
+	overview.Summary.RequestCount = overview.Usage.TotalRequests
+	overview.Summary.TokenCount = overview.Usage.TotalTokens
+	if overview.Summary.WindowMinutes > 0 {
+		overview.Summary.RPM = float64(overview.Summary.RequestCount) / float64(overview.Summary.WindowMinutes)
+		overview.Summary.TPM = float64(overview.Summary.TokenCount) / float64(overview.Summary.WindowMinutes)
+	}
+	if overview.Summary.WindowMinutes > usageOverviewDailyAverageDayMinutes {
+		days := float64(overview.Summary.WindowMinutes) / float64(usageOverviewDailyAverageDayMinutes)
+		overview.Summary.DailyAverageRequests = usageOverviewFloat64Ptr(float64(overview.Summary.RequestCount) / days)
+		overview.Summary.DailyAverageTokens = usageOverviewFloat64Ptr(float64(overview.Summary.TokenCount) / days)
+		overview.Summary.DailyAverageCost = usageOverviewFloat64Ptr(overview.Summary.TotalCost / days)
+		overview.Summary.DailyAverageRangeDays = usageOverviewFloat64Ptr(days)
+	}
+}
+
+func finalizeUsageOverviewSeries(series *dto.UsageOverviewSeriesRecord) {
+	for bucketKey, requests := range series.Requests {
+		bucketMinutes := usageOverviewSeriesBucketMinutes(bucketKey)
+		series.RPM[bucketKey] = float64(requests) / float64(bucketMinutes)
+		series.TPM[bucketKey] = float64(series.Tokens[bucketKey]) / float64(bucketMinutes)
+		inputTokens := series.CacheReadRateInputTokens[bucketKey]
+		if inputTokens <= 0 {
+			series.CacheReadRate[bucketKey] = nil
+			continue
+		}
+		value := float64(series.CacheReadRateReadTokens[bucketKey]) / float64(inputTokens) * 100
+		series.CacheReadRate[bucketKey] = &value
+	}
+}
+
+func usageOverviewSeriesBucketMinutes(bucketKey string) float64 {
+	if date, err := timeutil.ParseCivilDate(bucketKey); err == nil {
+		if bounds, exists := timeutil.DayBounds(date, time.Local); exists {
+			return bounds.Minutes()
+		}
+		return float64(usageOverviewDailyAverageDayMinutes)
+	}
+	return float64(time.Hour / time.Minute)
+}
+
+func usageOverviewFloat64Ptr(value float64) *float64 {
+	return &value
+}
+
+// normalizeUsageOverviewDimension 统一 usage 统计中的空维度 key。
+func normalizeUsageOverviewDimension(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return "unknown"
+	}
+	return trimmed
+}
+
+const (
+	usageOverviewDailyAverageDayMinutes      int64 = 24 * 60
+	usageOverviewDailyBucketThresholdMinutes int64 = 7 * 24 * 60
+)
+
+// computeWindowMinutes 计算 Overview 窗口分钟数，非整分钟向上取整。
+func computeWindowMinutes(filter dto.UsageQueryFilter) int64 {
+	if filter.StartTime == nil || filter.EndTime == nil {
+		return 0
+	}
+	start := timeutil.NormalizeStorageTime(*filter.StartTime)
+	end := timeutil.NormalizeStorageTime(*filter.EndTime)
+	if end.Before(start) {
+		return 0
+	}
+	minutes := int64(end.Sub(start) / time.Minute)
+	if end.Sub(start)%time.Minute != 0 {
+		minutes++
+	}
+	if minutes < 1 {
+		return 1
+	}
+	return minutes
+}
+
+// shouldBucketUsageOverviewByDay 决定主 series 使用小时桶还是天桶。
+func shouldBucketUsageOverviewByDay(filter dto.UsageQueryFilter, windowMinutes int64) bool {
+	if filter.Range == "all" || filter.Range == "7d" {
+		return true
+	}
+	return windowMinutes >= usageOverviewDailyBucketThresholdMinutes
+}
+
+// usageOverviewBucket 返回日或小时序列键；RPM/TPM 分母由序列收尾阶段统一计算。
+func usageOverviewBucket(timestamp time.Time, byDay bool) string {
+	if byDay {
+		return timeutil.NormalizeStorageTime(timestamp).Format("2006-01-02")
+	}
+	return timeutil.FormatStorageTime(timeutil.NormalizeStorageTime(timestamp).Truncate(time.Hour))
+}

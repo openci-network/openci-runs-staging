@@ -1,0 +1,220 @@
+package test
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"cpa-usage-keeper/internal/config"
+	"cpa-usage-keeper/internal/entities"
+	"cpa-usage-keeper/internal/repository"
+	repositorydto "cpa-usage-keeper/internal/repository/dto"
+
+	"gorm.io/gorm"
+)
+
+func TestCodexQuotaEfficiencyStoredCostIgnoresPricingDimensions(t *testing.T) {
+	for _, field := range []string{"api_group_key", "service_tier", "response_service_tier", "reasoning_effort", "endpoint", "executor_type", "model_alias"} {
+		t.Run(field, func(t *testing.T) {
+			db := openTestDatabase(t)
+			now := time.Date(2026, 8, 21, 12, 0, 0, 0, time.UTC)
+			seedCodexQuotaEfficiencyCycle(t, db, "codex-auth", now.Add(-5*time.Hour), now.Add(time.Hour), []codexQuotaEfficiencySegmentSeed{
+				{remaining: 90, first: now.Add(-3 * time.Hour), last: now.Add(-3 * time.Hour)},
+				{remaining: 89, first: now.Add(-time.Hour), last: now.Add(-time.Hour)},
+			})
+			seedCodexQuotaEfficiencyUsage(t, db,
+				usageEventForQuotaEfficiency("normal", "oauth", "codex-auth", now.Add(-2*time.Hour), 1_000_000),
+				usageEventForQuotaEfficiency("special", "oauth", "codex-auth", now.Add(-90*time.Minute), 1_000_000),
+			)
+			if err := db.Model(&entities.UsageEvent{}).Where("event_key = ?", "special").Update(field, "special").Error; err != nil {
+				t.Fatal(err)
+			}
+			result := buildCodexQuotaEfficiencyForTest(t, db, "codex-auth", now)
+			assertCodexQuotaEfficiencyUsage(t, result.Cycles[0].Usage, 2_000_000, 2, true)
+			assertCodexQuotaEfficiencyUsage(t, result.Cycles[0].Transitions[0].Usage, 2_000_000, 2, true)
+		})
+	}
+}
+
+func TestCodexQuotaEfficiencyUsesStoredCostWithNonAdditiveLegacyTokens(t *testing.T) {
+	for _, testCase := range []struct {
+		name   string
+		mutate func(*entities.UsageEvent)
+	}{
+		{name: "cache exceeds input", mutate: func(e *entities.UsageEvent) { e.CacheReadTokens = 2_000_000 }},
+		{name: "cache creation exceeds input", mutate: func(e *entities.UsageEvent) { e.CacheCreationTokens = 2_000_000 }},
+		{name: "negative input", mutate: func(e *entities.UsageEvent) { e.InputTokens = -1_000_000 }},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			db := openTestDatabase(t)
+			now := time.Date(2026, 8, 21, 12, 0, 0, 0, time.UTC)
+			seedCodexQuotaEfficiencyCycle(t, db, "codex-auth", now.Add(-10*time.Hour), now.Add(-5*time.Hour), []codexQuotaEfficiencySegmentSeed{
+				{remaining: 80, first: now.Add(-9 * time.Hour), last: now.Add(-9 * time.Hour)},
+				{remaining: 79, first: now.Add(-8 * time.Hour), last: now.Add(-8 * time.Hour)},
+			})
+			seedCodexQuotaEfficiencyCycle(t, db, "codex-auth", now.Add(-5*time.Hour), now.Add(time.Hour), []codexQuotaEfficiencySegmentSeed{
+				{remaining: 90, first: now.Add(-3 * time.Hour), last: now.Add(-3 * time.Hour)},
+				{remaining: 89, first: now.Add(-time.Hour), last: now.Add(-time.Hour)},
+			})
+			normal := usageEventForQuotaEfficiency("normal", "oauth", "codex-auth", now.Add(-2*time.Hour), 1_000_000)
+			legacy := usageEventForQuotaEfficiency("legacy", "oauth", "codex-auth", now.Add(-90*time.Minute), 1_000_000)
+			legacy.ReasoningEffort = "high"
+			testCase.mutate(&legacy)
+			seedCodexQuotaEfficiencyUsage(t, db,
+				usageEventForQuotaEfficiency("completed", "oauth", "codex-auth", now.Add(-8*time.Hour-30*time.Minute), 400_000),
+				normal, legacy,
+			)
+			result := buildCodexQuotaEfficiencyForTest(t, db, "codex-auth", now)
+			assertCodexQuotaEfficiencyUsage(t, result.Cycles[0].Usage, 2_000_000, 2, true)
+			assertCodexQuotaEfficiencyUsage(t, result.Cycles[0].Transitions[0].Usage, 2_000_000, 2, true)
+			// 旧数据位于后一个周期时，已经处理过的周期及变化区间也不能重复累加。
+			assertCodexQuotaEfficiencyUsage(t, result.Cycles[1].Usage, 400_000, 0.4, true)
+			assertCodexQuotaEfficiencyUsage(t, result.Cycles[1].Transitions[0].Usage, 400_000, 0.4, true)
+			if result.Cycles[0].Usage.Requests != 2 || result.Cycles[0].Transitions[0].Usage.Requests != 2 {
+				t.Fatalf("unexpected request totals: %+v", result.Cycles[0])
+			}
+		})
+	}
+}
+
+func TestCodexQuotaEfficiencyReadsNullableLegacyFieldsAndAlias(t *testing.T) {
+	db := openTestDatabase(t)
+	now := time.Date(2026, 8, 21, 12, 0, 0, 0, time.UTC)
+	seedCodexQuotaEfficiencyCycle(t, db, "codex-auth", now.Add(-5*time.Hour), now.Add(time.Hour), []codexQuotaEfficiencySegmentSeed{
+		{remaining: 90, first: now.Add(-3 * time.Hour), last: now.Add(-3 * time.Hour)},
+		{remaining: 89, first: now.Add(-time.Hour), last: now.Add(-time.Hour)},
+	})
+	event := usageEventForQuotaEfficiency("legacy-null", "oauth", "codex-auth", now.Add(-time.Hour), 0)
+	seedCodexQuotaEfficiencyUsage(t, db, event)
+	if err := db.Model(&entities.UsageEvent{}).Where("event_key = ?", event.EventKey).Updates(map[string]any{
+		"api_group_key": nil, "endpoint": nil, "model": nil, "failed": nil, "input_tokens": nil,
+		"output_tokens": nil, "reasoning_tokens": nil, "total_tokens": nil,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	alias := "priced-model"
+	aliased := usageEventForQuotaEfficiency("alias", "oauth", "codex-auth", now.Add(-time.Hour), 1_000_000)
+	aliased.Model, aliased.ModelAlias, aliased.Failed = "unknown-model", &alias, true
+	seedCodexQuotaEfficiencyUsage(t, db, aliased)
+	result := buildCodexQuotaEfficiencyForTest(t, db, "codex-auth", now)
+	for _, usage := range []repositorydto.CodexQuotaEfficiencyUsage{result.Cycles[0].Usage, result.Cycles[0].Transitions[0].Usage} {
+		assertCodexQuotaEfficiencyUsage(t, usage, 1_000_000, 1, true)
+		if usage.Requests != 2 || usage.SuccessfulRequests != 1 || usage.FailedRequests != 1 {
+			t.Fatalf("unexpected nullable/boundary counters: %+v", usage)
+		}
+	}
+}
+
+func TestCodexQuotaEfficiencyPreservesTokenComponents(t *testing.T) {
+	db := openTestDatabase(t)
+	now := time.Date(2026, 8, 21, 12, 0, 0, 0, time.UTC)
+	seedCodexQuotaEfficiencyCycle(t, db, "codex-auth", now.Add(-5*time.Hour), now.Add(time.Hour), []codexQuotaEfficiencySegmentSeed{
+		{remaining: 90, first: now.Add(-3 * time.Hour), last: now.Add(-3 * time.Hour)},
+		{remaining: 89, first: now.Add(-time.Hour), last: now.Add(-time.Hour)},
+	})
+	first := usageEventForQuotaEfficiency("first", "oauth", "codex-auth", now.Add(-2*time.Hour), 1_000_000)
+	first.OutputTokens, first.ReasoningTokens = 200_000, 70_000
+	first.CacheReadTokens, first.CacheCreationTokens, first.TotalTokens = 100_000, 50_000, 1_200_000
+	second := usageEventForQuotaEfficiency("second", "oauth", "codex-auth", now.Add(-90*time.Minute), 2_000_000)
+	second.OutputTokens, second.ReasoningTokens = 300_000, 80_000
+	second.CacheReadTokens, second.CacheCreationTokens, second.TotalTokens = 200_000, 25_000, 2_300_000
+	second.Endpoint, second.Failed = "/different-endpoint", true
+	firstCost, secondCost := 2.5, 4.975
+	first.CostUSD, second.CostUSD = &firstCost, &secondCost
+	seedCodexQuotaEfficiencyUsage(t, db, first, second)
+	result := buildCodexQuotaEfficiencyForTest(t, db, "codex-auth", now)
+	for _, usage := range []repositorydto.CodexQuotaEfficiencyUsage{result.Cycles[0].Usage, result.Cycles[0].Transitions[0].Usage} {
+		assertCodexQuotaEfficiencyUsage(t, usage, 3_500_000, 7.475, true)
+		if usage.InputTokens != 3_000_000 || usage.OutputTokens != 500_000 || usage.ReasoningTokens != 150_000 ||
+			usage.CacheReadTokens != 300_000 || usage.CacheCreationTokens != 75_000 ||
+			usage.Requests != 2 || usage.SuccessfulRequests != 1 || usage.FailedRequests != 1 {
+			t.Fatalf("unexpected token components or counters: %+v", usage)
+		}
+	}
+}
+
+func BenchmarkCodexQuotaEfficiencyHistory(b *testing.B) {
+	for _, testCase := range []struct {
+		name   string
+		events int
+	}{
+		{name: "30k_stored_cost", events: 30_000},
+		{name: "100k_stored_cost", events: 100_000},
+	} {
+		b.Run(testCase.name, func(b *testing.B) {
+			db := openQuotaEfficiencyBenchmarkDatabase(b, "quota.db")
+			now := time.Date(2026, 8, 31, 12, 0, 0, 0, time.UTC)
+			start := now.Add(-30 * 24 * time.Hour)
+			for cycleIndex := 0; cycleIndex < 144; cycleIndex++ {
+				cycleStart := start.Add(time.Duration(cycleIndex) * 5 * time.Hour)
+				segments := quotaEfficiencyBenchmarkSegments(cycleStart, 5*time.Hour)
+				seedCodexQuotaEfficiencyCycle(b, db, "codex-auth", cycleStart, cycleStart.Add(5*time.Hour), segments)
+			}
+			seedQuotaEfficiencyBenchmarkEvents(b, db, start, testCase.events, func(index int, at time.Time) entities.UsageEvent {
+				event := usageEventForQuotaEfficiency(fmt.Sprintf("event-%d", index), "oauth", "codex-auth", at, 1000)
+				event.APIGroupKey = fmt.Sprintf("group-%d", index%7)
+				event.Endpoint = fmt.Sprintf("/endpoint-%d", index%3)
+				event.ServiceTier = []string{"standard", "priority"}[index%2]
+				event.ReasoningEffort = []string{"low", "medium", "high"}[index%3]
+				return event
+			})
+			syncAllQuotaCyclesForTest(b, db, now)
+			query := repositorydto.CodexQuotaEfficiencyQuery{AuthIndex: "codex-auth", Now: now, RangeStart: start}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for iteration := 0; iteration < b.N; iteration++ {
+				result, err := repository.BuildCodexQuotaEfficiencyHistory(context.Background(), db, query)
+				if err != nil {
+					b.Fatal(err)
+				}
+				var requests int64
+				var cost float64
+				for _, cycle := range result.Cycles {
+					requests += cycle.Usage.Requests
+					cost += cycle.Usage.TotalCostUSD
+				}
+				if len(result.Cycles) != 144 || requests != int64(testCase.events) || math.Abs(cost-float64(testCase.events)/1000) > 1e-8 {
+					b.Fatalf("unexpected history: cycles=%d requests=%d cost=%f", len(result.Cycles), requests, cost)
+				}
+			}
+		})
+	}
+}
+
+func openQuotaEfficiencyBenchmarkDatabase(b *testing.B, filename string) *gorm.DB {
+	b.Helper()
+	db, err := repository.OpenDatabase(config.Config{SQLitePath: filepath.Join(b.TempDir(), filename)})
+	if err != nil {
+		b.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = sqlDB.Close() })
+	return db
+}
+
+func quotaEfficiencyBenchmarkSegments(start time.Time, duration time.Duration) []codexQuotaEfficiencySegmentSeed {
+	segments := make([]codexQuotaEfficiencySegmentSeed, 101)
+	for point := range segments {
+		observed := start.Add(time.Duration(point) * (duration / 100))
+		segments[point] = codexQuotaEfficiencySegmentSeed{remaining: 100 - point, first: observed, last: observed}
+	}
+	return segments
+}
+
+func seedQuotaEfficiencyBenchmarkEvents(b *testing.B, db *gorm.DB, start time.Time, count int, eventAt func(int, time.Time) entities.UsageEvent) {
+	b.Helper()
+	for offset := 0; offset < count; offset += 100 {
+		events := make([]entities.UsageEvent, 0, 100)
+		for index := offset; index < min(offset+100, count); index++ {
+			at := start.Add(time.Duration(index) * (30 * 24 * time.Hour / time.Duration(count)))
+			events = append(events, eventAt(index, at))
+		}
+		seedCodexQuotaEfficiencyUsage(b, db, events...)
+	}
+}

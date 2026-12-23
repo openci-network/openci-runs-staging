@@ -1,0 +1,63 @@
+package test
+
+import (
+	"testing"
+	"time"
+
+	"cpa-usage-keeper/internal/config"
+	"cpa-usage-keeper/internal/entities"
+)
+
+func TestNewWithConfigKeepsMemoryDatabaseOnOriginalSinglePool(t *testing.T) {
+	// 三种受支持内存 DSN 都必须保持旧单池语义，不能依赖 SQLite 官方不推荐的 shared-cache 拆池。
+	for name, databasePath := range map[string]string{
+		"anonymous":   ":memory:",
+		"memory_uri":  "file:keeper-memory-uri?mode=memory&cache=shared",
+		"special_uri": "file::memory:?cache=shared",
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := databasePoolTestConfig(databasePath)
+			application := newInitializedApp(t, cfg)
+
+			// 断言：内存库不能打开第二个 reader，避免产生独立空库或引入 shared-cache 锁语义。
+			if application.ReadDB == nil || application.ReadDB != application.DB {
+				t.Fatalf("expected memory database to reuse writer pool, write=%p read=%p", application.DB, application.ReadDB)
+			}
+			event := entities.UsageEvent{EventKey: "memory-read-pool-" + name, Model: "model-a", Timestamp: time.Now()}
+			if err := application.DB.Create(&event).Error; err != nil {
+				t.Fatalf("write memory usage event: %v", err)
+			}
+			var count int64
+			if err := application.ReadDB.Model(&entities.UsageEvent{}).Where("event_key = ?", event.EventKey).Count(&count).Error; err != nil {
+				t.Fatalf("read memory usage event: %v", err)
+			}
+			if count != 1 {
+				t.Fatalf("expected memory reader to observe writer data, got %d rows", count)
+			}
+
+			// 执行：同一池被两个 App 字段引用时，统一关闭入口必须只关闭一次并保持幂等。
+			if err := application.Close(); err != nil {
+				t.Fatalf("first Close returned error: %v", err)
+			}
+			if err := application.Close(); err != nil {
+				t.Fatalf("second Close returned error: %v", err)
+			}
+		})
+	}
+}
+
+func databasePoolTestConfig(databasePath string) config.Config {
+	// App 测试只构造本地资源，不启动 HTTP listener 或任何远端后台任务。
+	return config.Config{
+		AppPort:                "invalid-port",
+		CPABaseURL:             "https://cpa.example.com",
+		CPAManagementKey:       "secret",
+		RedisQueueIdleInterval: time.Second,
+		MetadataSyncInterval:   30 * time.Second,
+		SQLitePath:             databasePath,
+		RequestTimeout:         5 * time.Second,
+		LogLevel:               "info",
+		LogFileEnabled:         false,
+		LogRetentionDays:       7,
+	}
+}

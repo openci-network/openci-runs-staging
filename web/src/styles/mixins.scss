@@ -1,0 +1,130 @@
+/**
+ * SCSS 混入
+ */
+
+@use 'sass:math';
+@use './variables.scss' as *;
+
+// 响应式断点
+@mixin mobile {
+  @media (max-width: #{$breakpoint-mobile}) {
+    @content;
+  }
+}
+
+@mixin tablet {
+  @media (min-width: #{$breakpoint-mobile + 1}) and (max-width: #{$breakpoint-tablet}) {
+    @content;
+  }
+}
+
+@mixin desktop {
+  @media (min-width: #{$breakpoint-tablet + 1}) {
+    @content;
+  }
+}
+
+// Flexbox 居中
+@mixin flex-center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+// 文本截断
+@mixin text-ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+// 多行文本截断
+@mixin text-ellipsis-multiline($lines: 2) {
+  display: -webkit-box;
+  -webkit-line-clamp: $lines;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+// 按钮重置
+@mixin button-reset {
+  border: none;
+  background: none;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+  font: inherit;
+  color: inherit;
+  outline: none;
+
+  &:focus {
+    outline: 2px solid $primary-color;
+    outline-offset: 2px;
+  }
+}
+
+// 卡片标题旁的计数标签共用同一套尺寸与换行规则。
+@mixin card-count-badge {
+  display: inline-flex;
+  flex-shrink: 0;
+  white-space: nowrap;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 9px;
+  border: 0;
+  background: color-mix(in srgb, var(--text-primary) 9%, var(--bg-secondary));
+  color: color-mix(in srgb, var(--text-primary) 82%, var(--text-secondary));
+  font-size: 11px;
+  font-weight: 900;
+  font-variant-numeric: tabular-nums;
+}
+
+// 复用设置项卡片的轻量上浮、层次阴影与克制边框反馈。
+@mixin settings-card-hover-lift {
+  --settings-item-shadow-hover: 0 3px 6px -1px rgba(0, 0, 0, 0.08), 0 10px 20px -3px rgba(0, 0, 0, 0.12);
+  --settings-item-border-hover: color-mix(in srgb, var(--border-primary) 45%, var(--border-color));
+
+  :global([data-theme='dark']) & {
+    --settings-item-shadow-hover: 0 4px 8px -1px rgba(0, 0, 0, 0.35), 0 12px 24px -4px rgba(0, 0, 0, 0.48);
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    transition:
+      transform $transition-fast,
+      box-shadow $transition-fast,
+      border-color $transition-fast;
+
+    &:hover {
+      z-index: 1;
+      transform: translateY(-2px);
+      box-shadow: var(--settings-item-shadow-hover);
+      border-color: var(--settings-item-border-hover);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    transition: none;
+
+    &:hover {
+      transform: none;
+    }
+  }
+}
+
+// 页面宏区块统一入场动效：通过 global() 引用全局关键帧避免 CSS Modules 局部哈希化，
+// 动画结束立即释放 transform: none，保护内联 fixed 浮层与卡片 hover 交互。
+@mixin section-enter($step: 0, $distance: $enter-distance, $duration: $enter-duration) {
+  --keeper-enter-y: #{$distance};
+  animation: global(keeper-section-rise) #{$duration} #{$ease-spring} backwards;
+
+  @if $step > 0 {
+    animation-delay: #{math.min($step, 3) * $enter-stagger};
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    animation: none !important;
+  }
+}

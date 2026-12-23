@@ -1,0 +1,21 @@
+[Unit]
+Description=cpa-usage-keeper -> tokscale bridge + leaderboard submit
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# 1) Refresh gjc JSONL from the keeper DB (read-only; dates owning rows
+#    created in the last 7 days, rewritten from ALL rows of each date).
+# 2) Submit the same 7-day window to the tokscale leaderboard. The submit
+#    window intentionally matches the bridge refresh window so late-arriving
+#    keeper-export batches are re-submitted after their date files update.
+ExecStart=/usr/bin/python3 /home/ubuntu/usage-dashboard/scripts/tokscale_bridge.py --db /home/ubuntu/usage-dashboard/data/app.db
+ExecStart=/usr/bin/tokscale submit --week
+# Keep the scan+submit bounded so overlapping timer runs cannot stack. The bound
+# must stay above a real run: the tokscale submit step re-scans every
+# extraScanPath, and with the keeper DB at 426MB that step alone reached 9m54s
+# (2026-11-16 12:48 run) and was killed by the old 10min limit right after the
+# submission had already succeeded, so every recent run reported failure. The
+# 6h timer still prevents stacking; this only bounds a genuinely stuck run.
+TimeoutStartSec=40min

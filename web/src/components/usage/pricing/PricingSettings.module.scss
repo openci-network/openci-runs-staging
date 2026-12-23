@@ -1,0 +1,881 @@
+@use '../../../styles/mixins' as *;
+
+.settings {
+  @include section-enter(1);
+  container: pricing-list / inline-size;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  max-height: 780px;
+  // 外层宽度跟随设置页，与会话及 API Key 卡片共用左右边界。
+  width: 100%;
+  min-width: 0;
+  padding: 20px;
+  border: 1px solid var(--border-color);
+  border-radius: 24px;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+
+  > * {
+    flex-shrink: 0;
+  }
+}
+
+.listHeader,
+.headerActions,
+.listLabel,
+.modelActions,
+.sectionHeading,
+.editorFooter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.titleGroup {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.listHeader h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.headerActions {
+  justify-content: flex-end;
+}
+
+.listLabel {
+  margin: 18px 0 10px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.priceUnit {
+  margin-left: auto;
+  font-size: 11px;
+}
+
+.recalculationBanner {
+  margin-top: 16px;
+}
+
+.modelList[data-scroll-boundary-contained='true'] {
+  overscroll-behavior-y: contain;
+}
+
+.modelList {
+  display: grid;
+  gap: 8px;
+  // 仅列表滚动，标题及操作留在卡片顶部；少量模型按内容自然收缩。
+  flex-shrink: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 4px;
+  padding-bottom: 4px;
+  -webkit-overflow-scrolling: touch;
+}
+
+.modelCard {
+  display: grid;
+  grid-template-columns: minmax(118px, 1.1fr) minmax(220px, 2.5fr) minmax(110px, .8fr) auto;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 20px;
+  background: var(--bg-secondary);
+}
+
+.modelName,
+.modelMeta {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.modelName strong {
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+
+.modelName span,
+.modelMeta span,
+.modelPrices span {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.modelPrices {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+.modelPrices div {
+  min-width: 0;
+}
+
+.modelPrices strong {
+  display: block;
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.modelMeta strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.modelActions {
+  justify-content: flex-end;
+  flex-wrap: nowrap;
+}
+
+.emptyState {
+  margin-top: 12px;
+}
+
+.listNotice {
+  margin-top: 12px;
+}
+
+.notice {
+  margin: 12px 0 0;
+  padding: 0;
+  color: var(--success-color);
+  font-size: 12px;
+}
+
+.editorModalBody {
+  min-height: 0;
+  padding-bottom: 20px;
+}
+
+.editorModalFooter {
+  flex: 0 0 auto;
+}
+
+.editorModalFooter .editorFooterButton {
+  width: auto;
+}
+
+.editorBody {
+  container: pricing-editor / inline-size;
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  padding: 20px 24px 0;
+  color: var(--text-primary);
+}
+
+.settingsLayout,
+.configColumn,
+.branchBody,
+.previewBody,
+.branchEditorForm {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.previewColumn {
+  min-width: 0;
+}
+
+.previewDetails,
+.branchSection {
+  padding-top: 12px;
+  border-top: 1px solid var(--border-color);
+}
+
+.previewBody,
+.branchBody {
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.branchCard {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 18px;
+  background: var(--bg-secondary);
+}
+
+.branchIdentity,
+.branchRates {
+  min-width: 0;
+}
+
+.branchIdentity strong,
+.previewPlan h4 {
+  font-size: 12px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.branchChips,
+.branchActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.branchChips {
+  margin-top: 6px;
+}
+
+.branchChips span {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--border-color) 48%, transparent);
+  color: var(--text-secondary);
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}
+
+.branchRates {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.branchRates span {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.branchRates strong {
+  display: block;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.branchActions {
+  justify-content: flex-end;
+}
+
+.previewIntro,
+.previewCondition {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.previewPlan + .previewPlan {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-color);
+}
+
+.previewPlan h4,
+.previewConditions h4 {
+  margin: 0 0 6px;
+}
+
+.previewTable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.previewTable th,
+.previewTable td {
+  padding: 5px 0;
+  text-align: right;
+}
+
+.previewTable th:first-child,
+.previewTable td:first-child {
+  text-align: left;
+}
+
+.previewTable th {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.previewTable td:last-child {
+  font-weight: 600;
+}
+
+.previewConditions {
+  display: grid;
+  gap: 8px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-color);
+}
+
+.previewCondition span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.previewCondition strong {
+  flex-shrink: 0;
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.branchEditor {
+  container: pricing-editor / inline-size;
+  padding: 20px 24px 0;
+  color: var(--text-primary);
+}
+
+.branchEditorHeading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 18px;
+}
+
+.branchEditorHeading h3 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.branchEditorGrid {
+  display: grid;
+  gap: 18px;
+}
+
+.branchEditorSection {
+  display: grid;
+  align-content: start;
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.branchEditorSection legend {
+  margin-bottom: 10px;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.daysField {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 4px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-color);
+  color: var(--text-secondary);
+  font-size: 12px;
+
+  > span {
+    font-weight: 600;
+  }
+}
+
+.daysSwitcher {
+  display: flex;
+  width: max-content;
+  max-width: 100%;
+  min-width: 0;
+
+  > button {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+}
+
+.branchEditorPair,
+.branchPriceGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.modelField,
+.styleField,
+.field {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.fieldLabel {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.modelField {
+  width: min(340px, 100%);
+}
+
+.styleField {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  white-space: nowrap;
+}
+
+.styleSelect {
+  flex: 0 0 120px;
+  width: 120px;
+}
+
+.sectionHeading h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.sectionHeading > span {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--border-color) 48%, transparent);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.priceFieldHeading {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.priceFieldHeading > span:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.priceDurationBadge {
+  flex: 0 0 auto;
+}
+
+.defaultPricesSection {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.defaultPricesCard {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border-color);
+  border-radius: 14px;
+  background: var(--bg-secondary);
+}
+
+.priceGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.tieredPriceGrid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+// 分层网格包含 20px 时长徽标，统一字段标题行最小高度以保持同行控件上缘对齐。
+.tieredPriceGrid .fieldLabel,
+.tieredBranchPriceGrid .fieldLabel {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  min-height: 20px;
+}
+
+.tieredPriceGrid .fieldLabel > span,
+.tieredBranchPriceGrid .fieldLabel > span {
+  min-width: 0;
+}
+
+.multiplierRow {
+  display: grid;
+  grid-template-columns: calc((100% - 36px) / 4) minmax(0, 1fr);
+  align-items: end;
+  gap: 12px;
+  min-width: 0;
+  padding-top: 12px;
+  border-top: 1px dashed color-mix(in srgb, var(--border-color) 80%, transparent);
+}
+
+.tieredMultiplierRow {
+  grid-template-columns: calc((100% - 24px) / 3) minmax(0, 1fr);
+}
+
+.multiplierRow > span,
+.hint,
+.historyNotice {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.multiplierRow > span {
+  display: flex;
+  align-items: center;
+  min-height: var(--keeper-control-height-md);
+}
+
+.conditionSection {
+  padding-top: 12px;
+  border-top: 1px solid var(--border-color);
+}
+
+.conditionSummary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.conditionSummary:focus-visible {
+  outline: 2px solid var(--primary-color);
+  outline-offset: 2px;
+}
+
+.conditionSummary strong {
+  font-weight: 700;
+}
+
+.conditionSummary span {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--border-color) 48%, transparent);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.conditionBody {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.conditionRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(120px, .55fr) auto;
+  gap: 10px;
+  align-items: end;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 18px;
+  background: var(--bg-secondary);
+}
+
+.historyNotice {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--bg-primary);
+}
+
+.editorFooter {
+  justify-content: flex-end;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+@keyframes priceInvalidOdd {
+  0%, 100% { transform: translateX(0); }
+  35% { transform: translateX(-3px); }
+  70% { transform: translateX(3px); }
+}
+
+@keyframes priceInvalidEven {
+  0%, 100% { transform: translateX(0); }
+  35% { transform: translateX(-3px); }
+  70% { transform: translateX(3px); }
+}
+
+.shakeOdd {
+  animation: priceInvalidOdd 200ms ease;
+}
+
+.shakeEven {
+  animation: priceInvalidEven 200ms ease;
+}
+
+@container pricing-editor (max-width: 599px) {
+  .daysSwitcher {
+    width: 100%;
+
+    > button {
+      flex: 1 1 0;
+      min-width: 0;
+      padding-inline: 4px;
+    }
+  }
+
+  .priceGrid,
+  .tieredPriceGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .multiplierRow,
+  .tieredMultiplierRow {
+    grid-template-columns: calc((100% - 12px) / 2) minmax(0, 1fr);
+  }
+
+  .conditionRow {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .conditionRow > .iconDelete {
+    justify-self: end;
+  }
+
+  .branchRates {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container pricing-editor (min-width: 600px) {
+  .branchEditorGrid {
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+    gap: 28px;
+  }
+
+  .branchEditorSection + .branchEditorSection {
+    padding-left: 28px;
+    border-left: 1px solid var(--border-color);
+  }
+}
+
+@container pricing-editor (min-width: 880px) {
+  .tieredBranchPriceGrid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .settingsLayout {
+    grid-template-columns: minmax(0, 1fr) 290px;
+    gap: 24px;
+  }
+
+  .previewColumn {
+    padding-left: 22px;
+    border-left: 1px solid var(--border-color);
+  }
+
+  .previewDetails {
+    padding-top: 0;
+    border-top: 0;
+  }
+
+  .branchCard {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 8px;
+    padding: 10px 12px;
+  }
+
+  .branchRates { grid-column: 1 / -1; grid-row: 2; }
+  .branchActions { grid-column: 2; grid-row: 1; gap: 3px; flex-wrap: nowrap; }
+  .branchActions .branchActionButton { padding: 4px 7px; min-height: 30px; }
+}
+
+@container pricing-editor (max-width: 299px) {
+  .tieredPriceGrid, .tieredBranchPriceGrid { grid-template-columns: minmax(0, 1fr); }
+  .multiplierRow.tieredMultiplierRow .field { width: 100%; }
+}
+
+@container pricing-editor (max-width: 399px) {
+  // 条件字段保留完整输入宽度；倍率与删除共用末行，减少手机上的滚动。
+  .conditionRow {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .conditionRow > .field:nth-child(-n + 2) {
+    grid-column: 1 / -1;
+  }
+
+  .conditionRow > .iconDelete {
+    justify-self: end;
+  }
+
+  .branchEditorPair:has(.clockFields) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@container pricing-list (max-width: 679px) {
+  .modelCard {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .modelPrices,
+  .modelMeta {
+    grid-column: 1 / -1;
+  }
+
+  .modelActions {
+    grid-column: 2;
+    grid-row: 1;
+  }
+}
+
+@media (max-width: 480px) {
+  .settings {
+    padding: 14px;
+  }
+
+
+
+  .modelActions {
+    justify-content: flex-start;
+    grid-column: 1 / -1;
+    grid-row: auto;
+  }
+
+  .editorBody {
+    padding-inline: 16px;
+  }
+
+  .branchEditor {
+    padding-inline: 16px;
+  }
+
+
+
+  .multiplierRow {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+
+  .multiplierRow > span { min-height: 0; }
+
+  .multiplierRow .field {
+    width: calc((100% - 12px) / 2);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shakeOdd,
+  .shakeEven {
+    animation: none;
+  }
+}
+
+// 标题、图标和底部操作与确认原型一致，提示不改变草稿保存行为。
+.editorTitle { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.dirtyBadge { padding: 2px 8px; border-radius: 999px; background: var(--bg-primary); color: var(--text-secondary); font-size: 12px; font-weight: 400; }
+.iconDelete { flex-shrink: 0; }
+.conditionSummary { list-style: none; }
+.conditionSummary::-webkit-details-marker { display: none; }
+.conditionSummary > svg { margin-left: auto; transition: transform 150ms ease; }
+details[open] > .conditionSummary > svg { transform: rotate(180deg); }
+.historyNotice { display: flex; align-items: start; gap: 8px; padding: 12px 0; background: none; }
+.historyNotice > svg { flex-shrink: 0; }
+@container pricing-list (max-width: 399px) {
+  .modelPrices { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (pointer: coarse) {
+  .actionButton { min-height: var(--keeper-touch-target-min); }
+  .iconDelete {
+    width: var(--keeper-touch-target-min);
+    height: var(--keeper-touch-target-min);
+    min-width: var(--keeper-touch-target-min);
+    min-height: var(--keeper-touch-target-min);
+  }
+}
+
+.modelActionButton { flex-shrink: 0; white-space: nowrap; }
+.conditionFooter { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-direction: row; }
+@container pricing-editor (max-width: 599px) {
+  .conditionFooter { flex-wrap: wrap; }
+  .conditionFooterButton { margin-left: auto; }
+}
+
+// 条件说明与新增按钮共用一行；窄屏允许换行但操作始终靠右。
+.conditionFooter .hint { flex: 1; min-width: 140px; }
+.conditionFooterButton { flex-shrink: 0; }
+.conditionRow > .iconDelete { align-self: end; margin-bottom: 3px; }
+.footerActions { display: flex; justify-content: flex-end; gap: 12px; margin-left: auto; }
+.editorFooter > .historyNotice { flex: 1; min-width: 180px; padding: 0; }
+.field > div, .modelField > div { min-width: 0; }
+
+.clockFields { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 6px; }
+
+.editorTopBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  min-width: 0;
+}
+
+.editorTopBarAdd {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border-color);
+}
+
+.inlineControls {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.editorTopBar .modelField {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  flex: 1 1 176px;
+  max-width: 340px;
+}
+.modelSelect { flex: 1; min-width: 0; }
+@container pricing-editor (max-width: 599px) {
+  .editorTopBarAdd .modelField { flex-basis: 100%; max-width: none; }
+}
+
+.modelMeta { padding-right: 12px; }
+.modelMeta span { overflow-wrap: anywhere; }
+@media (pointer: coarse) { .conditionRow > .iconDelete { margin-bottom: 0; } }
+
+.branchName { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.branchName > svg { flex-shrink: 0; color: var(--text-secondary); }
+.branchName > span { min-width: 0; overflow-wrap: anywhere; }
+
+.modelTitleName { display: block; overflow: hidden; overflow-wrap: anywhere; min-width: 0; max-width: 100%; padding: 0; border: 0; background: none; color: inherit; font: inherit; line-height: 1.35; text-align: left; cursor: pointer; }
+.modelTitleName:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
+
+.modelTitleName > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; max-height: 2.7em; }

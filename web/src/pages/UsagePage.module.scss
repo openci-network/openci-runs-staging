@@ -1,0 +1,830 @@
+@use '../styles/variables' as *;
+@use '../styles/mixins' as *;
+
+.topBar {
+  position: sticky;
+  top: 16px;
+  z-index: 10;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: var(--keeper-top-bar-gap, 18px);
+  padding: var(--keeper-top-bar-padding-y, 18px) var(--keeper-top-bar-padding-x, 20px);
+  border: 1px solid var(--border-color);
+  border-radius: 24px;
+  background: color-mix(in srgb, var(--bg-primary) 84%, transparent);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.08);
+
+  @include mobile {
+    position: static;
+    padding: 16px;
+    border-radius: 20px;
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
+.brandBlock {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--keeper-toolbar-control-height, 42px);
+  padding: 0;
+  border-radius: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 20px;
+  font-weight: 900;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.topBarActions {
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+
+  @include mobile {
+    justify-content: space-between;
+  }
+}
+
+.themeSwitcher {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 4px;
+  height: 40px;
+  padding: 4px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background: color-mix(in srgb, var(--bg-secondary) 78%, transparent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.themePill {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 6px 12px;
+  line-height: 18px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+
+  &:hover {
+    color: var(--text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--primary-color);
+    outline-offset: 2px;
+  }
+}
+
+.themePillActive {
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.1);
+}
+
+.updateCheckSwitcher {
+  display: inline-flex;
+  align-items: stretch;
+  min-height: var(--keeper-toolbar-control-height, 42px);
+  padding: 4px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background: color-mix(in srgb, var(--bg-secondary) 78%, transparent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.updateCheckPill {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 8px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
+
+  &:hover:not(:disabled) {
+    color: var(--text-primary);
+  }
+
+  &:disabled {
+    cursor: wait;
+    opacity: 0.75;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--primary-color);
+    outline-offset: 2px;
+  }
+}
+
+.updateCheckPillLoading,
+.updateCheckPillActive {
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.1);
+}
+
+.updateCheckPillInner {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.updateCheckSpinner {
+  width: 12px;
+  height: 12px;
+  border-width: 2px;
+  border-color: rgba($primary-color, 0.25);
+  border-top-color: var(--primary-color);
+}
+
+.updateCheckDot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--danger-color);
+  box-shadow: 0 0 0 3px rgba($error-color, 0.18);
+}
+
+.requestEventsViewToolbar {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.requestEventsUpdateTime {
+  margin-right: auto;
+  color: var(--text-tertiary);
+  font-size: var(--keeper-body-font-size);
+}
+
+.toolbarRow {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+  padding: 0 2px;
+}
+
+.tabBar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+  width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+.tabPill {
+  appearance: none;
+  border: 1px solid var(--border-color);
+  background: color-mix(in srgb, var(--bg-primary) 82%, transparent);
+  color: var(--text-secondary);
+  font: inherit;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  text-decoration: none;
+  padding: 8px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+
+  &:hover {
+    color: var(--text-primary);
+    background: var(--bg-secondary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--primary-color);
+    outline-offset: 2px;
+  }
+}
+
+.tabPillActive {
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  border-color: rgba($primary-color, 0.45);
+  box-shadow:
+    0 0 0 1px rgba($primary-color, 0.08) inset,
+    0 4px 12px rgba($primary-color, 0.14);
+}
+
+// 普通 Keeper 使用淡背景连接分组，以主题化顶部高光代替完整外框。
+.tabBarConnected {
+  display: inline-flex;
+  align-items: stretch;
+  width: max-content;
+  max-width: 100%;
+  min-height: 40px;
+  padding: 4px;
+  gap: 0;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bg-secondary) 78%, transparent);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--text-primary) 12%, transparent);
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+:global([data-theme='dark']) .tabBarConnected {
+  border-color: transparent;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.tabBarConnected .tabPill {
+  flex: 0 0 auto;
+  min-height: 32px;
+  padding: 7px 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.tabBarConnected:lang(zh) .tabPill {
+  padding-inline: 16px;
+}
+
+.tabBarConnected .tabPill:not(.tabPillActive):hover {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--bg-primary) 58%, transparent);
+}
+
+.tabBarConnected .tabPillActive {
+  border: 0;
+  color: var(--text-primary);
+  background: var(--bg-primary);
+  box-shadow: 0 6px 16px color-mix(in srgb, var(--text-primary) 10%, transparent);
+}
+
+.toolbarActionsRight {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+  width: 100%;
+  min-width: 0;
+
+  @include mobile {
+    align-items: stretch;
+    justify-content: flex-start;
+  }
+}
+
+.toolbarActionsRightAnimated {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  column-gap: 10px;
+}
+
+.toolbarContextSlot {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: end;
+  min-width: 0;
+}
+
+.toolbarContextSlotImmediate {
+  display: contents;
+}
+
+.usageFilterTransition {
+  grid-area: 1 / 1;
+  width: max-content;
+  max-width: 0;
+  min-width: 0;
+  justify-self: end;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(8px);
+  transition:
+    max-width 340ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 260ms ease,
+    transform 340ms cubic-bezier(0.22, 1, 0.36, 1),
+    margin-bottom 340ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.usageFilterTransitionOpen {
+  max-width: 960px;
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateX(0);
+}
+
+.usageFilterTransitionInner {
+  width: max-content;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.usageFilterTransitionPopoverOpen,
+.usageFilterTransitionPopoverOpen .usageFilterTransitionInner,
+.usageFilterTransitionPopoverOpen .usageFilterBar,
+.usageFilterTransitionPopoverOpen .apiKeyFilterGroup {
+  overflow: visible;
+}
+
+.usageFilterTransitionPopoverOpen {
+  z-index: 50;
+}
+
+// CPAMC 保留既有即时挂载布局；动画与 Grid 隔离只应用于普通 Keeper 页面。
+.usageFilterTransitionImmediate {
+  display: contents;
+  opacity: 1;
+  pointer-events: auto;
+  transform: none;
+  transition: none;
+}
+
+.usageFilterTransitionImmediate .usageFilterTransitionInner {
+  display: contents;
+}
+
+.usageFilterBar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-height: 220px;
+  opacity: 1;
+  overflow: hidden;
+  transform: translateY(0);
+  transition:
+    max-height 340ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 240ms ease,
+    transform 340ms cubic-bezier(0.22, 1, 0.36, 1),
+    margin 340ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.usageFilterField {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.apiKeyFilterGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  min-width: 0;
+  max-width: min(100%, 680px);
+  min-height: 46px;
+  padding: 4px 6px 4px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--bg-secondary) 78%, transparent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  opacity: 1;
+  overflow: hidden;
+  transform: translateX(0);
+  transition:
+    max-width 340ms cubic-bezier(0.22, 1, 0.36, 1),
+    min-height 340ms cubic-bezier(0.22, 1, 0.36, 1),
+    padding 340ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-width 340ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 260ms ease,
+    transform 340ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+
+.apiKeyFilterField {
+  flex: 0 0 auto;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.usageFilterLabel {
+  padding-left: 10px;
+  font-size: 10px;
+  line-height: 1;
+  color: var(--text-secondary);
+  font-weight: 700;
+}
+
+.apiKeySelectControl {
+  width: 172px;
+  min-width: 0;
+  flex: 0 0 172px;
+}
+
+.apiKeyFilterGroup .usageFilterLabel {
+  padding-left: 0;
+  white-space: nowrap;
+}
+
+.apiKeyExcludeMenu {
+  position: relative;
+  flex: 0 0 auto;
+
+  &[open] .apiKeyExcludeSummary {
+    border-color: var(--accent-color);
+    color: var(--accent-color);
+  }
+}
+
+.providerFilterMenu {
+  min-width: 0;
+  max-width: 100%;
+
+  summary {
+    height: auto;
+    min-height: 34px;
+    white-space: normal;
+    text-align: center;
+  }
+
+  @include mobile {
+    .apiKeyExcludePopover {
+      left: 0;
+      right: auto;
+      width: min(320px, calc(100vw - 64px));
+    }
+  }
+}
+
+.apiKeyExcludeSummary {
+  display: inline-flex;
+  align-items: center;
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 9999px;
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  list-style: none;
+  white-space: nowrap;
+
+  &::-webkit-details-marker {
+    display: none;
+  }
+}
+
+.apiKeyExcludePopover {
+  position: absolute;
+  z-index: 40;
+  top: calc(100% + 8px);
+  right: 0;
+  width: min(320px, calc(100vw - 32px));
+  padding: 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 14px;
+  background: var(--bg-primary);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.22);
+}
+
+.apiKeyExcludeHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 800;
+
+  button {
+    border: 0;
+    background: transparent;
+    color: var(--accent-color);
+    font: inherit;
+    cursor: pointer;
+  }
+}
+
+.apiKeyExcludeOptions {
+  display: grid;
+  gap: 4px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.apiKeyExcludeOption {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  padding: 8px 9px;
+  border-radius: 9px;
+  color: var(--text-primary);
+  font-size: 12px;
+  cursor: pointer;
+
+  &:hover {
+    background: var(--bg-secondary);
+  }
+
+  input {
+    flex: 0 0 auto;
+    accent-color: var(--accent-color);
+  }
+
+  span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.apiKeyExcludeEmpty {
+  display: block;
+  padding: 10px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  text-align: center;
+}
+
+.usageRefreshSlot {
+  display: flex;
+  justify-content: flex-end;
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.usageFilterActions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex: 0 0 auto;
+}
+
+
+@media (max-width: #{$breakpoint-tablet}) {
+  .toolbarActionsRight {
+    align-items: flex-start;
+    justify-content: flex-start;
+  }
+
+  .usageFilterBar {
+    width: 100%;
+    justify-content: flex-start;
+    max-height: none;
+    overflow: visible;
+  }
+
+  .apiKeyFilterField {
+    flex: 0 0 auto;
+    width: auto;
+  }
+
+  .usageRefreshSlot {
+    margin-left: auto;
+  }
+
+  .usageFilterActions {
+    margin-left: 0;
+  }
+
+}
+
+@include mobile {
+  .tabPill {
+    white-space: nowrap;
+  }
+
+  .toolbarRow {
+    gap: 10px;
+  }
+
+  .toolbarActionsRight,
+  .usageFilterBar,
+  .apiKeyFilterGroup,
+  .usageFilterField,
+  .usageRefreshSlot,
+  .usageFilterActions,
+  .refreshMainActionShell,
+  .refreshMainActionButton {
+    width: 100%;
+  }
+
+  .toolbarActionsRightAnimated {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 0;
+  }
+
+  .toolbarContextSlot {
+    width: 100%;
+  }
+
+  .usageFilterTransition,
+  .usageFilterTransitionInner {
+    width: 100%;
+  }
+
+  .toolbarActionsRightAnimated .usageFilterTransition {
+    max-height: 0;
+    transition:
+      max-width 340ms cubic-bezier(0.22, 1, 0.36, 1),
+      max-height 340ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 260ms ease,
+      transform 340ms cubic-bezier(0.22, 1, 0.36, 1),
+      margin-bottom 340ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .toolbarActionsRightAnimated .usageFilterTransitionOpen {
+    max-width: 100%;
+    max-height: 280px;
+    margin-bottom: 10px;
+  }
+
+  .usageFilterBar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .apiKeyFilterGroup {
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .apiKeyFilterField {
+    flex-basis: 100%;
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  .apiKeySelectControl {
+    width: 100%;
+    max-width: 100%;
+    flex: 1 1 auto;
+  }
+
+  .apiKeyExcludeMenu,
+  .apiKeyExcludeSummary {
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  .apiKeyExcludeSummary {
+    justify-content: center;
+  }
+
+  .apiKeyFilterField {
+    align-items: center;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .usageRefreshSlot,
+  .usageFilterActions {
+    margin-left: 0;
+  }
+  .usageContainer {
+    gap: 12px;
+  }
+
+  // 移动端内容 gap 为 12px，补齐工具条下方的 24px 留白。
+  .usageContainerStandalone > [data-dashboard-toolbar] {
+    margin-bottom: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .usageFilterTransition,
+  .usageFilterBar {
+    transition: none;
+  }
+
+  .usageFilterTransition {
+    transform: none;
+  }
+}
+
+.errorBox {
+  padding: 10px;
+  background-color: rgba($error-color, 0.1);
+  border: 1px solid var(--error-color);
+  border-radius: $radius-sm;
+  color: var(--error-color);
+  font-size: 12px;
+}
+
+.updateCheckToast {
+  position: fixed;
+  top: 20px;
+  right: 20px;
+  z-index: $z-notification;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(360px, calc(100vw - 40px));
+  padding: 12px 14px;
+  border-radius: 16px;
+  border: 1px solid var(--border-color);
+  background: color-mix(in srgb, var(--bg-primary) 92%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.16);
+
+  @include mobile {
+    top: 12px;
+    right: 12px;
+    max-width: calc(100vw - 24px);
+  }
+}
+
+.updateCheckToastInfo {
+  border-color: rgba($primary-color, 0.28);
+}
+
+.updateCheckToastSuccess {
+  border-color: rgba($success-color, 0.32);
+}
+
+.updateCheckToastError {
+  border-color: rgba($error-color, 0.34);
+}
+
+.updateCheckToastMessage {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+
+.updateCheckToastClose {
+  flex-shrink: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 4px 6px;
+  border-radius: 999px;
+
+  &:hover {
+    color: var(--text-primary);
+    background: var(--bg-secondary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--primary-color);
+    outline-offset: 2px;
+  }
+}
+
+.credentialsSections,
+.settingsSections {
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+  gap: 18px;
+}
+
+.credentialsSections > :last-child {
+  flex: 1 0 auto;
+}

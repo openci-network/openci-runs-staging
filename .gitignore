@@ -1,0 +1,53 @@
+# internal docs
+.dev-docs/
+.agents/
+.claude/
+.codex/
+.worktrees/
+plans/
+AGENTS.md
+
+# local environment files
+.env
+.env.*
+!.env.example
+
+# runtime data
+/data/
+/test/
+*.db
+*.db-*
+.tmp-test.db
+backups/
+.runtime-test/
+
+# frontend dependencies and build output
+web/node_modules/
+web/dist/
+web/dist-demo/
+web/dist-ssr/
+
+# Python bytecode
+__pycache__/
+
+# logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# local overrides
+*.local
+
+# editor and OS files
+.DS_Store
+.vscode/
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
