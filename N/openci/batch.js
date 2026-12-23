@@ -184,19 +184,30 @@ var COMPONENT_TOOLS = Object.keys(RUST_COMPONENTS);
 var RUST_TOOLS = ["cargo", "rustc", "rustup"];
 var TOOL_LAUNCHERS = [...Object.keys(TOOL_PACKAGES), ...RUST_TOOLS, ...COMPONENT_TOOLS, "zig"];
 var PACKAGE_TOOL_DIR = "/opt/openci/package-tools";
-var PACKAGE_TOOLS = ["chown", "chgrp", "install", "adduser"];
+var PACKAGE_TOOLS = ["chown", "chgrp", "install", "adduser", "dpkg-statoverride"];
 var PACKAGE_TOOL = `#!/bin/bash -p
 tool=\${0##*/}
 case "$tool" in adduser) real=/usr/sbin/adduser ;; *) real=/usr/bin/$tool ;; esac
 [ -n "\${DPKG_MAINTSCRIPT_NAME-}" ] || exec "$real" "$@"
+note() { echo "[openci] note: \${DPKG_MAINTSCRIPT_PACKAGE-a package} \${DPKG_MAINTSCRIPT_NAME}: the owner stays root, as the job has no other user: $*" >&2; }
+if [ "$tool" = adduser ]; then
+  # It says on its output why it stopped and then takes the new user back, so it runs again without a home directory.
+  said=$(LC_ALL=C "$real" "$@")
+  status=$? refused=$'(^|\\n)Stopped: chown [0-9]+:[0-9]+ (/[^\\n]*): Invalid argument(\\n|$)'
+  if [ "$status" = 0 ] || ! [[ $said =~ $refused ]]; then
+    [ -z "$said" ] || printf '%s\\n' "$said"
+    exit "$status"
+  fi
+  home=\${BASH_REMATCH[2]}
+  note "$tool $*"
+  "$real" --no-create-home "$@" && mkdir -p "$home"
+  exit
+fi
 exec 3>&1
 fault=$(LC_ALL=C exec -a "$tool" "$real" "$@" 2>&1 >&3 3>&-)
 status=$?
 exec 3>&-
-case "$tool" in
-  adduser) refused='^Stopped: chown [0-9]+:[0-9]+ (/.*): Invalid argument$' ;;
-  *) refused="^$tool: (changing (ownership|group) of|cannot change (ownership|owner and permissions) of|failed to chown) .*: Invalid argument( \\(os error 22\\))?$" ;;
-esac
+refused="^$tool: (error: error setting ownership of|changing (ownership|group) of|cannot change (ownership|owner and permissions) of|failed to chown) .*: Invalid argument( \\(os error 22\\))?$"
 passed=$status
 if [ "$status" != 0 ] && [ -n "$fault" ]; then
   passed=0
@@ -206,14 +217,13 @@ if [ "$status" = 0 ] || [ "$passed" != 0 ]; then
   [ -z "$fault" ] || printf '%s\\n' "$fault" >&2
   exit "$status"
 fi
-echo "[openci] note: \${DPKG_MAINTSCRIPT_PACKAGE-a package} \${DPKG_MAINTSCRIPT_NAME}: the owner stays root, as the job has no other user: $tool $*" >&2
-# adduser takes the new user back when it cannot give away the home directory, so it runs again without one.
-if [ "$tool" = adduser ]; then
-  [[ $fault =~ $refused ]] && home=\${BASH_REMATCH[1]}
-  "$real" --no-create-home "$@" && mkdir -p "$home"
-  exit
-fi
-[ "$tool" = install ] || exit 0
+note "$tool $*"
+case "$tool" in
+  # Of "user group mode file" the mode still counts.
+  dpkg-statoverride) exec chmod "\${@: -2}" ;;
+  install) ;;
+  *) exit 0 ;;
+esac
 # install stops before it sets the mode, so it runs again without the owner.
 args=()
 while [ $# -gt 0 ]; do
