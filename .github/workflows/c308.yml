@@ -8,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        g: [h1, h2, h3]
+        g: [i1, i2, i3, i4]
     runs-on: c308-${{ matrix.g }}
     timeout-minutes: 58
     steps:
@@ -19,7 +19,7 @@ jobs:
         run: |
           set -u; n=0
           df -Pm / /var/tmp /home 2>/dev/null; nproc; free -m | head -2; id -un
-          export BOX_TIMEOUT=900 BOX_TMP=$(mktemp -d /var/tmp/c308.XXXX)
+          export BOX_TIMEOUT=1500 BOX_TMP=$(mktemp -d /var/tmp/c308.XXXX)
           while read -r g v repo sha job; do
             [[ $g == "$G" ]] || continue
             n=$((n+1)); t=$SECONDS; echo "C308RUN $n $v $repo $sha ${job:+job}"

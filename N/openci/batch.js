@@ -842,457 +842,10 @@ function runtimeCondition(value, lookup) {
   }
 }
 
-// runner/src/shell-words.ts
-var KEYWORD = /^(?:then|do|else|elif|if|while|until|time|!|\{|\})$/;
-var ASSIGNMENT = /^[A-Za-z_]\w*\+?=/;
-function shellCommands(script) {
-  const commands = [];
-  const frames = [{ close: "", words: [], word: null, quoted: false }];
-  let documents = [];
-  const endWord = (frame) => {
-    if (frame.word !== null && !(frame.words.length === 0 && (KEYWORD.test(frame.word) || ASSIGNMENT.test(frame.word))))
-      frame.words.push(frame.word);
-    frame.word = null;
-  };
-  const endCommand = (frame) => {
-    endWord(frame);
-    if (frame.words.length > 0)
-      commands.push(frame.words);
-    frame.words = [];
-  };
-  let i = 0;
-  while (i < script.length) {
-    const frame = frames.at(-1);
-    const ch = script[i];
-    const add = (text) => void (frame.word = (frame.word ?? "") + text);
-    if (ch === "\\") {
-      if (script[i + 1] !== `
-`)
-        add(script[i + 1] ?? "");
-      i += 2;
-    } else if (script.startsWith("$((", i)) {
-      const end = script.indexOf("))", i);
-      add("$");
-      i = end < 0 ? script.length : end + 2;
-    } else if (script.startsWith("$" + "{", i)) {
-      const close = script[i + 2] === "{" ? "}}" : "}";
-      const end = script.indexOf(close, i);
-      const next = end < 0 ? script.length : end + close.length;
-      add(script.slice(i, next));
-      i = next;
-    } else if (script.startsWith("$(", i) || ch === "`" && frame.close !== "`") {
-      add("$");
-      frames.push({ close: ch === "$" ? ")" : "`", words: [], word: null, quoted: false });
-      i += ch === "$" ? 2 : 1;
-    } else if (ch === '"') {
-      add("");
-      frame.quoted = !frame.quoted;
-      i++;
-    } else if (ch === frame.close && !frame.quoted) {
-      endCommand(frame);
-      frames.pop();
-      i++;
-    } else if (frame.quoted) {
-      add(ch);
-      i++;
-    } else if (ch === "'") {
-      const end = script.indexOf("'", i + 1);
-      add(script.slice(i + 1, end < 0 ? script.length : end));
-      i = end < 0 ? script.length : end + 1;
-    } else if (ch === "#" && frame.word === null) {
-      const end = script.indexOf(`
-`, i);
-      i = end < 0 ? script.length : end;
-    } else if (script.startsWith("<<<", i)) {
-      add("<<<");
-      endWord(frame);
-      i += 3;
-    } else if (script.startsWith("<<", i)) {
-      const [all, name] = /^<<-?[ \t]*([^\s;&|<>()]*)/.exec(script.slice(i, i + 200));
-      documents.push(name.replace(/["'\\]/g, ""));
-      i += all.length;
-    } else if (ch === `
-`) {
-      endCommand(frame);
-      i++;
-      for (const name of documents) {
-        while (i < script.length) {
-          const end = script.indexOf(`
-`, i);
-          const line = script.slice(i, end < 0 ? script.length : end);
-          i = end < 0 ? script.length : end + 1;
-          if (line.trim() === name)
-            break;
-        }
-      }
-      documents = [];
-    } else if (ch === "&" && (/[<>]$/.test(frame.word ?? "") || script[i + 1] === ">")) {
-      add(ch);
-      i++;
-    } else if (";&|()".includes(ch)) {
-      endCommand(frame);
-      if (ch === "(")
-        frames.push({ close: ")", words: [], word: null, quoted: false });
-      i++;
-    } else if (/\s/.test(ch)) {
-      endWord(frame);
-      i++;
-    } else {
-      add(ch);
-      i++;
-    }
-  }
-  while (frames.length > 0)
-    endCommand(frames.pop());
-  return commands;
-}
-var WRAPPER = /^(?:xargs|env|exec|nohup|timeout|nice|command)$/;
-var named = (word) => word.slice(word.lastIndexOf("/") + 1);
-function needsRealSudo(script, shell) {
-  return shellCommands(script).some((words) => {
-    const [command, ...rest] = words;
-    if (command === "sudo") {
-      const next = rest.find((word) => !/^-[EnHS]$/.test(word));
-      return shell === "sh" || next?.startsWith("-") === true;
-    }
-    if (command.endsWith("/sudo"))
-      return true;
-    if (WRAPPER.test(command)) {
-      if (command === "command" && /^-[vV]$/.test(rest[0] ?? ""))
-        return false;
-      return rest.find((word) => !/^(?:-.*|\d+\w?|\{\})$/.test(word) && !ASSIGNMENT.test(word)) === "sudo";
-    }
-    const inner = /^(?:ba|da)?sh$/.test(named(command)) ? rest[rest.findIndex((word) => /^-[a-z]*c$/.test(word)) + 1] : undefined;
-    return inner !== undefined && rest.some((word) => /^-[a-z]*c$/.test(word)) && needsRealSudo(inner, shell === "sh" || named(command) !== "bash" ? "sh" : "bash");
-  });
-}
-var INSTALLER = /^(?:apt-get|apt|dnf|microdnf|yum|brew|snap|choco|conda|mamba|pipx|pip3?|gem|cargo|go) install$|^apk add$/;
-var GLOBAL_INSTALLER = /^(?:npm|pnpm|bun) (?:install|i|add)$/;
-var BARE_OPTION = /^(?:-[yqgU]|-qq|-yq|-qy|-yqq|--(?:yes|assume-yes|quiet|global|upgrade|user|locked|force|no-cache|no-cache-dir|no-install-recommends|break-system-packages|cask))$|^--[\w-]+=/;
-function installedPrograms(script) {
-  return shellCommands(script).flatMap((command) => {
-    let words = command;
-    if (words[0] === "sudo")
-      words = words.slice(1 + words.slice(1).findIndex((word) => !/^-[EnHS]$/.test(word) && !ASSIGNMENT.test(word)));
-    if (/^python3?$/.test(words[0] ?? "") && words[1] === "-m")
-      words = words.slice(2);
-    const [tool, ...rest] = words;
-    const at = rest.findIndex((word) => !BARE_OPTION.test(word));
-    const verb = `${tool} ${rest[at]}`;
-    if (!INSTALLER.test(verb) && !(GLOBAL_INSTALLER.test(verb) && rest.some((word) => word === "-g" || word === "--global")))
-      return [];
-    const packages = rest.slice(at + 1).filter((word, i, all) => !/^-|[<>]/.test(word) && (i === 0 || BARE_OPTION.test(all[i - 1]) || !/^-|[<>]$/.test(all[i - 1])));
-    return packages.flatMap((word) => {
-      const name = word.replace(/(?:@|==|=).*$/, "");
-      if (tool === "go")
-        return /^[\w-]+\.[\w.-]+\//.test(name) ? [named(name)] : [];
-      if (name === "protobuf-compiler")
-        return ["protoc"];
-      return /^[\w.+-]+$/.test(name) && !name.startsWith(".") ? [name] : [];
-    });
-  });
-}
-
-// runner/src/delivery.ts
-var NEVER_SENDS = "it publishes, deploys or sends something out, which OpenCI never does";
-var ONLY_TEXT = /^(?:echo|printf|grep|egrep|rg|sed|awk|test|\[|\[\[|which|type|man|apt|apt-get|apk|brew|openci_\w+)$/;
-var STARTS = /^(?:sudo|doas|env|command|exec|builtin|time|timeout|nohup|nice|ionice|stdbuf|setsid|xargs|parallel|retry|watch|xvfb-run|npx|bunx|pnpx|uvx|pipx|uv|poetry|pipenv|pdm|hatch|rye|bundle|dotenv|cross-env|mise|nix|nix-shell|direnv|conda|micromamba|npm|pnpm|yarn|bun|corepack|docker|podman)$/;
-var RUNS_TEXT = /^(?:ba|z|da|k|a)?sh$|^(?:eval|su|ssh|nix|nix-shell|xargs|concurrently|script|watch)$/;
-var RUNS_FILE = /^(?:(?:ba|z|da|k|a)?sh|source|\.|python(?:3(?:\.\d+)?)?|node|bun|deno|tsx|ts-node|ruby|perl|php|pwsh)$/;
-var RUNS_TASK = /^(?:npm|pnpm|yarn|bun|deno|make|gmake|just|task|rake|gulp|grunt|nx|turbo|lerna|mage|invoke|inv|gradle|gradlew|sbt|ant|composer|cargo|poe|nox|tox|hatch|pdm)$/;
-var DRY_RUN = /^--(?:dry-?run|just-print|no-publish|skip-publish|publish-never)(?:=(?:true|client|server|all))?$|^--(?:snapshot|skip=publish|publish=never|noop|no-push)$/;
-var SENDING_NAME = /(?:^|[^a-z])(?:deploy|publish|unpublish)(?!ed|er)|(?:^|[^a-z])(?:semantic-release|gh-pages)(?:$|[^a-z])/i;
-var RELEASE_NAME = /(?:^|[^a-z])release(?!d|s\b)/i;
-var RELEASE_FILE = /^(?:(?:do|make|run|create|push|upload|cut)[-_])?release(?:\.\w+)?$/i;
-var SENDS_AND = /(?:deploy|publish|release)[-_ ]?(?:and|n|then)[-_ ]|[-_ ](?:and|n|then)[-_ ]?(?:deploy|publish|release)/i;
-var STAYS = /(?<!la|at)test(?!net|flight|[-_ ]?pypi)|check|lint|valid|verif|dry|local|build|prepare|note|changelog|docs?:|install/i;
-var sends = (name, release) => SENDS_AND.test(name) || (SENDING_NAME.test(name) || release && RELEASE_NAME.test(name)) && !STAYS.test(name);
-var fileSends = (word) => !/\s/.test(word) && (sends(baseName(word), false) || RELEASE_FILE.test(baseName(word)));
-var baseName = (word) => word.slice(word.lastIndexOf("/") + 1);
-var optionsOut = (args) => args.filter((word) => !word.startsWith("-"));
-var SENDS = {
-  npm: /^(?:publish|unpublish|deprecate|dist-tag (?:add|rm)|access|owner)\b/,
-  twine: /^upload\b/,
-  poetry: /^publish\b/,
-  uv: /^publish\b/,
-  flit: /^publish\b/,
-  hatch: /^publish\b/,
-  pdm: /^publish\b/,
-  rye: /^publish\b/,
-  cargo: /^(?:publish|yank|release|smart-release|(?:ws|workspaces) publish)\b/,
-  gem: /^(?:push|yank)\b/,
-  bundle: /^exec (?:rake release|gem push)\b/,
-  rake: /^release\b/,
-  docker: /^(?:(?:image |manifest )?push|compose .*\bpush|stack deploy|service update|trust sign)\b/,
-  podman: /^(?:(?:image |manifest )?push)\b/,
-  buildah: /^push\b/,
-  crane: /^(?:push|copy|cp|tag|append|mutate)\b/,
-  oras: /^(?:push|copy|cp|attach)\b/,
-  skopeo: /^(?:copy|sync|delete)\b/,
-  cosign: /^(?:sign|attest|attach|upload)\b/,
-  ko: /^(?:publish|apply|build|resolve)\b/,
-  helm: /^(?:push|install|upgrade|uninstall|rollback|cm-push|repo .*index)\b/,
-  helmfile: /^(?:apply|sync|destroy)\b/,
-  kubectl: /^(?:.* )?(?:apply|create|delete|replace|patch|set|rollout|scale|edit|annotate|label|expose|run|cp|drain|autoscale)\b/,
-  oc: /^(?:.* )?(?:apply|create|delete|replace|patch|set|rollout|start-build|new-app)\b/,
-  kustomize: /(?!)/,
-  argocd: /\b(?:sync|set|create|delete)\b/,
-  flux: /^(?:push|create|bootstrap|reconcile|delete)\b/,
-  terraform: /^(?:.* )?(?:apply|destroy|import|taint)\b/,
-  tofu: /^(?:.* )?(?:apply|destroy|import|taint)\b/,
-  terragrunt: /\b(?:apply|destroy)\b/,
-  pulumi: /^(?:up|update|destroy|import|refresh)\b/,
-  cdk: /^(?:deploy|destroy|bootstrap)\b/,
-  cdktf: /^(?:deploy|destroy)\b/,
-  sam: /^(?:deploy|delete|sync|publish)\b/,
-  serverless: /^(?:deploy|remove)\b/,
-  sls: /^(?:deploy|remove)\b/,
-  sst: /^(?:deploy|remove)\b/,
-  aws: /^s3 (?:cp|sync|mv|rm|mb|rb)\b|\b(?:create|update|put|delete|deploy|publish|start|run|register|invoke|send|upload|push|terminate|stop|modify|complete|batch-write|batch-delete)(?:-[\w-]+)?\b/,
-  gcloud: /\b(?:deploy|submit|create|update|delete|publish|upload|import|cp|rsync|patch|call|execute|migrate)\b/,
-  gsutil: /\b(?:cp|rsync|mv|rm|mb|rb|acl|setmeta|web)\b/,
-  az: /\b(?:deploy|create|update|delete|upload|upload-batch|publish|up|push|sync|start|restart|invoke|run)\b/,
-  gh: /^(?:release (?:create|upload|edit|delete|delete-asset)|(?:pr|issue) (?:create|comment|edit|close|merge|review|reopen|ready|delete|lock|pin|transfer|develop)|workflow (?:run|enable|disable)|run (?:rerun|cancel|delete)|repo (?:create|sync|edit|delete|fork|rename|archive)|gist (?:create|edit|delete)|label (?:create|edit|delete|clone)|secret (?:set|delete)|variable (?:set|delete)|cache delete)\b/,
-  hub: /^(?:release (?:create|edit|delete)|push|pull-request|sync)\b/,
-  glab: /^(?:release|mr|issue) (?:create|upload|update|note|merge)\b/,
-  goreleaser: /^(?:release|publish|continue)\b/,
-  changeset: /^publish\b/,
-  lerna: /^(?:.* )?(?:publish|version)\b/,
-  nx: /^(?:.* )?(?:release|publish|deploy)\b/,
-  jsr: /^publish\b/,
-  deno: /^(?:publish|deploy)\b/,
-  deployctl: /^deploy\b/,
-  vsce: /^(?:publish|unpublish)\b/,
-  ovsx: /^publish\b/,
-  tfx: /\bpublish\b/,
-  clasp: /^(?:push|deploy)\b/,
-  auto: /^(?:release|shipit|canary|latest|next|comment|label)\b/,
-  vercel: /^(?!(?:build|pull|dev|link|login|whoami|inspect|logs|ls|list|env (?:pull|ls))\b)/,
-  netlify: /^(?:deploy|api)\b/,
-  wrangler: /\b(?:deploy|publish|put|upload|create|delete|execute)\b/,
-  firebase: /^(?:deploy|hosting:\S+|appdistribution:\S+|ext:\S+)/,
-  flyctl: /^(?:deploy|launch|scale|secrets|machine)\b/,
-  fly: /^(?:deploy|launch|scale|secrets|machine)\b/,
-  heroku: /^(?:container:(?:push|release)|git:\S+|releases:\S+|config:set|run|ps:\S+|builds:create)/,
-  railway: /^(?:up|deploy|redeploy)\b/,
-  render: /\bdeploys? create\b/,
-  dokku: /./,
-  eb: /^(?:deploy|create|terminate)\b/,
-  now: /^/,
-  surge: /^/,
-  caprover: /^deploy\b/,
-  doctl: /\b(?:create|update|delete|create-deployment)\b/,
-  convox: /^deploy\b/,
-  cf: /^push\b/,
-  mkdocs: /^gh-deploy\b/,
-  mike: /^(?:deploy|delete|alias|set-default)\b/,
-  quarto: /^publish\b/,
-  "ghp-import": /^/,
-  "gh-pages": /^/,
-  shinylive: /(?!)/,
-  rsconnect: /^deploy\b/,
-  eas: /^(?:submit|update|channel|branch)\b|\bbuild\b/,
-  expo: /^(?:publish|upload:\S+)/,
-  fastlane: /^(?!(?:.* )?(?:tests?|scan|lint|unit\S*|help|install_plugins|update_fastlane)\b)/,
-  "appcenter": /\b(?:release|upload|distribute)\b/,
-  pod: /^(?:trunk|repo push|repo add)\b/,
-  "xcrun": /^(?:altool|notarytool|iTMSTransporter)\b/,
-  supply: /^/,
-  pilot: /^/,
-  dotnet: /^nuget (?:push|delete)\b/,
-  nuget: /^(?:push|delete)\b/,
-  choco: /^push\b/,
-  conan: /^upload\b/,
-  luarocks: /^upload\b/,
-  mix: /^(?:hex\.publish|release\.publish|deploy)\b/,
-  rebar3: /^hex publish\b/,
-  dart: /^pub (?:publish|lish)\b/,
-  flutter: /^pub (?:publish|lish)\b/,
-  pub: /^publish\b/,
-  cabal: /^upload\b/,
-  stack: /^upload\b/,
-  opam: /^publish\b/,
-  "opam-publish": /^/,
-  lein: /^(?:deploy|release)\b/,
-  clojure: /(?!)/,
-  nimble: /^publish\b/,
-  dub: /(?!)/,
-  elm: /^publish\b/,
-  "elm-publish": /^/,
-  typst: /(?!)/,
-  mvn: /(?:^|\s|:)(?:deploy|perform|release)\b/,
-  mvnw: /(?:^|\s|:)(?:deploy|perform|release)\b/,
-  sbt: /\b(?:publish|publishSigned|release|sonatype\w*|ci-release)\b(?!Local)/,
-  mill: /\bpublish(?!Local)/,
-  snapcraft: /^(?:push|upload|release|promote)\b/,
-  charmcraft: /^(?:upload|release)\b/,
-  flatpak: /(?!)/,
-  butler: /^push\b/,
-  "steamcmd": /^/,
-  "anaconda": /^(?:.* )?upload\b/,
-  copr: /^build/,
-  "copr-cli": /^build/,
-  dput: /^/,
-  osc: /^(?:commit|ci)\b/,
-  "web-ext": /^sign\b/,
-  "chrome-webstore-upload": /^/,
-  "chrome-webstore-upload-cli": /^/,
-  hf: /^(?:upload|repo)\b/,
-  "huggingface-cli": /^(?:upload|repo)\b/,
-  modal: /^deploy\b/,
-  prefect: /^deploy\b/,
-  dbt: /(?!)/,
-  "semantic-release": /^/,
-  "python-semantic-release": /^(?:publish|version)?/,
-  "release-it": /^/,
-  "standard-version": /(?!)/,
-  np: /^/,
-  "release-please": /^/,
-  "bumpp": /^/,
-  codecov: /(?!)/,
-  "ansible-playbook": /^/,
-  ansible: /^/,
-  cap: /\bdeploy\b/,
-  capistrano: /\bdeploy\b/,
-  sf: /\b(?:deploy|publish|push|create|delete|install)\b/,
-  sfdx: /\b(?:deploy|publish|push|create|delete|install)\b|:(?:deploy|push|publish|create|install)\b/,
-  "electron-builder": /(?!)/,
-  kamal: /^(?:deploy|redeploy|setup|push|app|env)\b/,
-  dep: /^deploy\b/,
-  scp: /^/,
-  sftp: /^/,
-  ftp: /^/,
-  lftp: /^/,
-  ncftpput: /^/,
-  ssh: /^/,
-  sshpass: /^/,
-  mail: /^/,
-  sendmail: /^/,
-  msmtp: /^/,
-  swaks: /^/
-};
-var LOCAL_ADDRESS = /(?:^|\/\/|@)(?:localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1?\]|host\.docker\.internal)(?=[:/]|$)/;
-var LOCAL_IN_TEXT = /\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0)\b|--resolve\b/;
-function gitSends(args) {
-  let i = 0;
-  while (args[i]?.startsWith("-"))
-    i += /^(?:-C|-c|--git-dir|--work-tree|--namespace|--exec-path)$/.test(args[i]) ? 2 : 1;
-  const [verb, next] = args.slice(i);
-  if (verb === "push")
-    return !args.some((word) => word === "-n");
-  return verb === "send-email" || verb === "send-pack" || verb === "svn" && next === "dcommit" || /^(?:subtree|lfs|flow)$/.test(verb ?? "") && args.slice(i + 1).some((word) => /^(?:push|publish)$/.test(word));
-}
-function wgetSends(args) {
-  return args.some((word, i) => /^--(?:post-|body-)(?:data|file)/.test(word) || /^--method=(?!GET|HEAD)/i.test(word) || args[i - 1] === "--method" && !/^(?:GET|HEAD)$/i.test(word)) && !args.some((word) => LOCAL_ADDRESS.test(word));
-}
-function curlSends(args) {
-  const writes = args.some((word, i) => /^(?:-[a-zA-Z]*[dFT]|--(?:data(?:-\w+)*|json|form(?:-string)?|upload-file)(?:=.*)?)$/.test(word) || /^-(?:d|F|T)./.test(word) || /^(?:-X|--request=|--method=)(?:POST|PUT|PATCH|DELETE)$/i.test(word) || /^(?:-\w*X|--request|--method)$/.test(args[i - 1] ?? "") && !/^(?:GET|HEAD|OPTIONS)$/i.test(word));
-  return writes && !args.some((word) => LOCAL_ADDRESS.test(word)) && !args.some((word) => /^(?:-G|--get)$/.test(word));
-}
-function programSends(words) {
-  const program = baseName(words[0]).replace(/@[^@]*$/, "");
-  const args = program === "cargo" && words[1]?.startsWith("+") ? words.slice(2) : words.slice(1);
-  if (args.some((word) => DRY_RUN.test(word)))
-    return false;
-  if (args.some((word, i) => /^(?:--publish|-p)$/.test(args[i - 1] ?? "") && /^(?:always|onTag|onTagOrDraft)$/.test(word)) || args.some((word) => /^--publish=(?:always|onTag|onTagOrDraft)$/.test(word)))
-    return true;
-  if (program === "ko" && args.some((word) => /^(?:--local|-L|--push=false)$/.test(word)))
-    return false;
-  if (program === "ssh" && args.some((word) => /^git@(?:github|gitlab)\.com$/.test(word)))
-    return false;
-  if (program === "git")
-    return gitSends(args);
-  if (program === "curl" || program === "wget" || program === "xh" || program === "http" || program === "https")
-    return program.startsWith("http") || program === "xh" ? args.some((word) => /^(?:POST|PUT|PATCH|DELETE)$/.test(word)) && !args.some((word) => LOCAL_ADDRESS.test(word)) : program === "wget" ? wgetSends(args) : curlSends(args);
-  if (program === "rsync")
-    return args.some((word) => /^(?!\/|\.)[^/\s]+:|^rsync:\/\//.test(word));
-  if (/^docker(?:-compose)?$|^podman$|^buildctl$/.test(program) && args.some((word, i) => word === "--push" || /\btype=registry\b|\bpush=true\b/.test(word) || args[i - 1] === "--push" && word !== "false"))
-    return true;
-  if (program === "docker-compose")
-    return args.includes("push");
-  if (program === "gh" && args[0] === "api" && args.includes("graphql"))
-    return args.some((word) => /\bmutation\b/.test(word));
-  if (program === "gh" && args[0] === "api")
-    return args.some((word, i) => /^(?:-f|-F|--field|--raw-field|--input)/.test(word) || /^(?:-X|--method)$/.test(args[i - 1] ?? "") && word !== "GET" || /^-X(?:POST|PUT|PATCH|DELETE)$|^--method=(?!GET)/.test(word));
-  if (/^gradlew?$/.test(program))
-    return optionsOut(args).some((task) => /(?:^|:)(?:publish|upload|release|deploy|closeAndRelease|appDistributionUpload)/i.test(task) && !/local|test|check|build|notes|dependenc|^:?(?:[\w-]+:)?release(?:Unit|Android)/i.test(task)) || args.includes("-Prelease") && args.includes("publish");
-  if (/^python(?:3(?:\.\d+)?)?$/.test(program)) {
-    if (args[0] === "-m" && args[1] !== undefined)
-      return programSends(args.slice(1));
-    if (/^(?:setup|ez_setup)\.py$/.test(baseName(args[0] ?? "")) && args.some((word) => word === "upload" || word === "register"))
-      return true;
-  }
-  const plain = optionsOut(args);
-  const text = plain.join(" ");
-  if (/^(?:npm|pnpm|yarn|bun)$/.test(program)) {
-    const quiet = /^(?:test|t|install|i|ci|add|view|info|pack|why|ls|list|audit|cache|config|set|init|link)$/.test(plain[0] ?? "");
-    if (!quiet && plain[0] !== "run" && plain.slice(0, 5).some((word, i) => (word === "publish" || word === "unpublish") && plain[i - 1] !== "run"))
-      return true;
-    if (program !== "bun" && SENDS.npm.test(text))
-      return true;
-  } else if (Object.hasOwn(SENDS, program) && SENDS[program].test(text))
-    return true;
-  if ((words[0].includes("/") || /\.(?:sh|bash|py|rb|pl|[cm]?[jt]s|ps1)$/.test(program)) && fileSends(words[0]))
-    return true;
-  if (RUNS_FILE.test(program) && plain[0] !== undefined && /[./]/.test(plain[0]) && fileSends(plain[0]))
-    return true;
-  if (!RUNS_TASK.test(program))
-    return false;
-  const tasks = /^(?:npm|pnpm|yarn|bun|deno|turbo|composer|hatch|pdm)$/.test(program) ? taskNames(plain) : program === "cargo" ? plain[0] === "xtask" ? plain.slice(1, 2) : [] : plain;
-  return tasks.some((task) => sends(task, /^(?:npm|pnpm|yarn|bun|cargo|rake)$/.test(program)));
-}
-function taskNames(plain) {
-  const run = plain.findIndex((word) => /^(?:run|run-script|task|workspace|--)$/.test(word));
-  if (run >= 0)
-    return plain.slice(run + 1, run + 3);
-  return /^(?:test|install|i|ci|add|exec|x|dlx|remove|create)$/.test(plain[0] ?? "") ? [] : plain.slice(0, 1);
-}
-var MAX_DEPTH = 4;
-var INSTALLS = /^(?:install|add|i|remove|uninstall|update|upgrade)$/;
-function commandSends(words, depth) {
-  const program = baseName(words[0]);
-  if (program === "find") {
-    const at = words.findIndex((word) => /^-(?:exec|execdir|ok)$/.test(word));
-    return at >= 0 && words[at + 1] !== undefined && commandSends(words.slice(at + 1), depth + 1);
-  }
-  if (ONLY_TEXT.test(program))
-    return false;
-  if (programSends(words))
-    return true;
-  const installs = words.findIndex((word) => INSTALLS.test(word));
-  const started = installs < 0 ? words : words.slice(0, installs);
-  if (STARTS.test(program) && started.some((word, i) => i > 0 && !word.startsWith("-") && !/\s/.test(word) && (Object.hasOwn(SENDS, baseName(word).replace(/@[^@]*$/, "")) || /^(?:git|curl|wget|rsync|gradlew?|python3?|docker-compose)$/.test(baseName(word)) || word.includes("/")) && programSends(words.slice(i))))
-    return true;
-  return RUNS_TEXT.test(program) && words.slice(1).some((word) => /\s/.test(word) && textSends(word, depth + 1).sends);
-}
-var RUN_DOCUMENT = /(?:^|[\s;|&(])(?:(?:ba|z|da)?sh|ssh|eval|su|sudo|python3?|node|ruby|cat\b[^\n]*>\s*\S+\.(?:sh|bash))\b[^\n]*<<-?[ \t]*["'\\]?(\w+)["']?[^\n]*\n([\s\S]*?)\n[ \t]*\1[ \t]*(?=\n|$)/g;
-var TESTS = /(?<!la|at|con)test|spec\b|jest|mocha|\b[tn]ox\b|cypress|playwright|e2e|\bctest\b/i;
-function textSends(text, depth) {
-  if (depth > MAX_DEPTH)
-    return { sends: true, tests: false };
-  const commands = shellCommands(text);
-  const here = LOCAL_IN_TEXT.test(text);
-  const sending = commands.filter((words) => commandSends(words, depth) && !(here && /^(?:curl|wget|http|https|xh)$/.test(baseName(words[0])) && !words.some((word) => /^(?:https?:\/\/)?[\w-]+\.[\w.-]+(?:[/:]|$)/.test(word) && !/\.(?:json|txt|xml|ya?ml|html|log)$/.test(word))));
-  const documents = [...text.matchAll(RUN_DOCUMENT)].some(([, , body]) => textSends(body, depth + 1).sends);
-  const both = sending.some((words) => words.some((word) => SENDS_AND.test(baseName(word)) && /test/i.test(word)));
-  const tests = both || commands.some((words) => !sending.includes(words) && !ONLY_TEXT.test(baseName(words[0])) && !/^(?:git|cd|export|cp|mv|rm|mkdir|ls|cat|tar|zip)$/.test(words[0]) && TESTS.test(words.join(" ")));
-  return { sends: sending.length > 0 || documents, tests: tests || sending.some((words) => RUNS_TEXT.test(baseName(words[0])) && TESTS.test(words.join(" "))) };
-}
-function deliveryOf(run, env) {
-  const named = Object.entries(env).filter(([name, value]) => /\s/.test(value) && new RegExp(`\\$\\{?${name}\\b`).test(run)).map(([, value]) => value);
-  const found = textSends(run, 0);
-  if (!found.sends && !named.some((value) => textSends(value, 1).sends))
-    return "none";
-  return found.tests ? "with-tests" : "only";
-}
-
-class SendsWithTests extends Error {
-}
-
 // runner/src/yaml.ts
 class YamlError extends Error {
 }
-var MAX_DEPTH2 = 64;
+var MAX_DEPTH = 64;
 var ESCAPES = { "0": "\x00", a: "\x07", b: "\b", t: "\t", "\t": "\t", n: `
 `, v: "\v", f: "\f", r: "\r", e: "\x1B", " ": " ", '"': '"', "/": "/", "\\": "\\", N: "\x85", _: "\xA0", L: "\u2028", P: "\u2029" };
 var HEX_ESCAPES = { x: 2, u: 4, U: 8 };
@@ -1501,7 +1054,7 @@ class Parser {
     return next && next.indent > parentIndent ? this.parseNodeAt(next.indent, parentIndent) : null;
   }
   parseNodeAt(indent, parentIndent) {
-    if (++this.depth > MAX_DEPTH2)
+    if (++this.depth > MAX_DEPTH)
       this.fail("nesting is too deep");
     try {
       const line = this.peek();
@@ -1888,7 +1441,7 @@ class FlowParser {
     this.skip();
     const ch = this.text[this.pos];
     if (ch === "[" || ch === "{") {
-      if (++this.depth > MAX_DEPTH2)
+      if (++this.depth > MAX_DEPTH)
         this.fail("nesting is too deep");
       const result = ch === "[" ? this.sequence() : this.mapping();
       this.depth--;
@@ -2183,6 +1736,157 @@ function countTests(raw) {
   return Math.min(MAX_TESTS, Math.max(goTests, goPackages, tapPlan ? tapTests : 0, ...totals));
 }
 
+// runner/src/shell-words.ts
+var KEYWORD = /^(?:then|do|else|elif|if|while|until|time|!|\{|\})$/;
+var ASSIGNMENT = /^[A-Za-z_]\w*\+?=/;
+function shellCommands(script) {
+  const commands = [];
+  const frames = [{ close: "", words: [], word: null, quoted: false }];
+  let documents = [];
+  const endWord = (frame) => {
+    if (frame.word !== null && !(frame.words.length === 0 && (KEYWORD.test(frame.word) || ASSIGNMENT.test(frame.word))))
+      frame.words.push(frame.word);
+    frame.word = null;
+  };
+  const endCommand = (frame) => {
+    endWord(frame);
+    if (frame.words.length > 0)
+      commands.push(frame.words);
+    frame.words = [];
+  };
+  let i = 0;
+  while (i < script.length) {
+    const frame = frames.at(-1);
+    const ch = script[i];
+    const add = (text) => void (frame.word = (frame.word ?? "") + text);
+    if (ch === "\\") {
+      if (script[i + 1] !== `
+`)
+        add(script[i + 1] ?? "");
+      i += 2;
+    } else if (script.startsWith("$((", i)) {
+      const end = script.indexOf("))", i);
+      add("$");
+      i = end < 0 ? script.length : end + 2;
+    } else if (script.startsWith("$" + "{", i)) {
+      const close = script[i + 2] === "{" ? "}}" : "}";
+      const end = script.indexOf(close, i);
+      const next = end < 0 ? script.length : end + close.length;
+      add(script.slice(i, next));
+      i = next;
+    } else if (script.startsWith("$(", i) || ch === "`" && frame.close !== "`") {
+      add("$");
+      frames.push({ close: ch === "$" ? ")" : "`", words: [], word: null, quoted: false });
+      i += ch === "$" ? 2 : 1;
+    } else if (ch === '"') {
+      add("");
+      frame.quoted = !frame.quoted;
+      i++;
+    } else if (ch === frame.close && !frame.quoted) {
+      endCommand(frame);
+      frames.pop();
+      i++;
+    } else if (frame.quoted) {
+      add(ch);
+      i++;
+    } else if (ch === "'") {
+      const end = script.indexOf("'", i + 1);
+      add(script.slice(i + 1, end < 0 ? script.length : end));
+      i = end < 0 ? script.length : end + 1;
+    } else if (ch === "#" && frame.word === null) {
+      const end = script.indexOf(`
+`, i);
+      i = end < 0 ? script.length : end;
+    } else if (script.startsWith("<<<", i)) {
+      add("<<<");
+      endWord(frame);
+      i += 3;
+    } else if (script.startsWith("<<", i)) {
+      const [all, name] = /^<<-?[ \t]*([^\s;&|<>()]*)/.exec(script.slice(i, i + 200));
+      documents.push(name.replace(/["'\\]/g, ""));
+      i += all.length;
+    } else if (ch === `
+`) {
+      endCommand(frame);
+      i++;
+      for (const name of documents) {
+        while (i < script.length) {
+          const end = script.indexOf(`
+`, i);
+          const line = script.slice(i, end < 0 ? script.length : end);
+          i = end < 0 ? script.length : end + 1;
+          if (line.trim() === name)
+            break;
+        }
+      }
+      documents = [];
+    } else if (ch === "&" && (/[<>]$/.test(frame.word ?? "") || script[i + 1] === ">")) {
+      add(ch);
+      i++;
+    } else if (";&|()".includes(ch)) {
+      endCommand(frame);
+      if (ch === "(")
+        frames.push({ close: ")", words: [], word: null, quoted: false });
+      i++;
+    } else if (/\s/.test(ch)) {
+      endWord(frame);
+      i++;
+    } else {
+      add(ch);
+      i++;
+    }
+  }
+  while (frames.length > 0)
+    endCommand(frames.pop());
+  return commands;
+}
+var WRAPPER = /^(?:xargs|env|exec|nohup|timeout|nice|command)$/;
+var named = (word) => word.slice(word.lastIndexOf("/") + 1);
+function needsRealSudo(script, shell) {
+  return shellCommands(script).some((words) => {
+    const [command, ...rest] = words;
+    if (command === "sudo") {
+      const next = rest.find((word) => !/^-[EnHS]$/.test(word));
+      return shell === "sh" || next?.startsWith("-") === true;
+    }
+    if (command.endsWith("/sudo"))
+      return true;
+    if (WRAPPER.test(command)) {
+      if (command === "command" && /^-[vV]$/.test(rest[0] ?? ""))
+        return false;
+      return rest.find((word) => !/^(?:-.*|\d+\w?|\{\})$/.test(word) && !ASSIGNMENT.test(word)) === "sudo";
+    }
+    const inner = /^(?:ba|da)?sh$/.test(named(command)) ? rest[rest.findIndex((word) => /^-[a-z]*c$/.test(word)) + 1] : undefined;
+    return inner !== undefined && rest.some((word) => /^-[a-z]*c$/.test(word)) && needsRealSudo(inner, shell === "sh" || named(command) !== "bash" ? "sh" : "bash");
+  });
+}
+var INSTALLER = /^(?:apt-get|apt|dnf|microdnf|yum|brew|snap|choco|conda|mamba|pipx|pip3?|gem|cargo|go) install$|^apk add$/;
+var GLOBAL_INSTALLER = /^(?:npm|pnpm|bun) (?:install|i|add)$/;
+var BARE_OPTION = /^(?:-[yqgU]|-qq|-yq|-qy|-yqq|--(?:yes|assume-yes|quiet|global|upgrade|user|locked|force|no-cache|no-cache-dir|no-install-recommends|break-system-packages|cask))$|^--[\w-]+=/;
+function installedPrograms(script) {
+  return shellCommands(script).flatMap((command) => {
+    let words = command;
+    if (words[0] === "sudo")
+      words = words.slice(1 + words.slice(1).findIndex((word) => !/^-[EnHS]$/.test(word) && !ASSIGNMENT.test(word)));
+    if (/^python3?$/.test(words[0] ?? "") && words[1] === "-m")
+      words = words.slice(2);
+    const [tool, ...rest] = words;
+    const at = rest.findIndex((word) => !BARE_OPTION.test(word));
+    const verb = `${tool} ${rest[at]}`;
+    if (!INSTALLER.test(verb) && !(GLOBAL_INSTALLER.test(verb) && rest.some((word) => word === "-g" || word === "--global")))
+      return [];
+    const packages = rest.slice(at + 1).filter((word, i, all) => !/^-|[<>]/.test(word) && (i === 0 || BARE_OPTION.test(all[i - 1]) || !/^-|[<>]$/.test(all[i - 1])));
+    return packages.flatMap((word) => {
+      const name = word.replace(/(?:@|==|=).*$/, "");
+      if (tool === "go")
+        return /^[\w-]+\.[\w.-]+\//.test(name) ? [named(name)] : [];
+      if (name === "protobuf-compiler")
+        return ["protoc"];
+      return /^[\w.+-]+$/.test(name) && !name.startsWith(".") ? [name] : [];
+    });
+  });
+}
+
 // runner/src/run-gaps.ts
 var NO_EFFECT = /(?:^|[/-])(?:cache|upload|codecov|coveralls|coverage|report(?:er|ing)?|notif\w*|slack|discord|telegram|comment|summary|badge|annotat\w*)(?=$|[/-])/i;
 var SETUP_ACTION = /\/(?:setup|install)-([\w.+-]+)$|\/([\w.+-]+)-(?:setup|installer)$|^subosito\/(flutter)-action$/;
@@ -2253,23 +1957,7 @@ function failedStep(log, own) {
 function missingProgram(lines) {
   return lines.flatMap((line) => MISSING_PROGRAM.flatMap((pattern) => pattern.exec(line.trim())?.[1] ?? []));
 }
-function failedAfterSending(log, gaps) {
-  const lines = log.replace(/\x1b\[[0-9;]*m/g, "").split(/\r?\n/);
-  const end = lines.findLastIndex((line) => /^\[openci\] step [\d.]+ failed \(exit \d+\)$/.test(line));
-  const step = /^\[openci\] step ([\d.]+) /.exec(lines[end] ?? "")?.[1];
-  const left = step === undefined ? undefined : gaps.leftOut.find((item) => item.sends === true && isBefore(item.step, step));
-  if (step === undefined || left === undefined)
-    return null;
-  const start = lines.findLastIndex((line, i) => i < end && (line.startsWith(`[openci] step ${step}: `) || TRUNCATED.test(line)));
-  if (countTests(lines.slice(start + 1, end).join(`
-`)) > 0)
-    return null;
-  return clip(`step ${step} failed after OpenCI left out step ${left.step} (${left.name.slice(0, 60)}), which sends something out`);
-}
 function notTheCode(log, gaps) {
-  const afterSending = failedAfterSending(log, gaps);
-  if (afterSending !== null)
-    return afterSending;
   const failed = failedStep(log, gaps.own);
   if (failed === null || countTests(failed.output.join(`
 `)) > 0 || failed.output.some((line) => FAILED_TEST.test(line)))
@@ -2443,33 +2131,13 @@ function runsOnLinux(runsOn, lists) {
 }
 var NAME_ORDER = [/(?<!la)test(?!ed|s?[-_ ]*passed)/i, /latest/i, /test/i, /(^|[^a-z])ci([^a-z]|$)|check/i, /build/i, /(?:)/];
 var delivers = (name) => /deploy|publish|release|testflight/i.test(name.replace(/(?:check|build)[-_ ]*release|release[-_ ]*(?:check|build)/gi, ""));
-function isDeliveryJob(id, job) {
-  const label = [id, asText(job.name) ?? ""].join(" ");
-  return delivers(label) && !/(?<!la|at)test(?!flight|net|[-_ ]?pypi)/i.test(label);
-}
-var isSendingJob = (id, job) => isDeliveryJob(id, job) || job.environment !== undefined && job.environment !== null;
-function hasSendingJob(sources) {
-  return sources.some(({ text }) => {
-    let workflow;
-    try {
-      workflow = asObj(parseYaml(text));
-    } catch {
-      return false;
-    }
-    if (!TRIGGERS.some((event) => triggers(workflow?.on).has(event)))
-      return false;
-    return Object.entries(asObj(workflow?.jobs) ?? {}).some(([id, value]) => {
-      const job = asObj(value);
-      return job !== null && (isSendingJob(id, job) || Array.isArray(job.steps) && job.steps.some((step) => deliveryOf(asText(asObj(step)?.run) ?? "", {}) !== "none"));
-    });
-  });
-}
 function rankJob(file, id, job, order) {
   const names = [id, asText(job.name) ?? ""];
   const label = names.join(" ");
-  const tier = NAME_ORDER.findIndex((pattern) => pattern.test(label));
+  const last = delivers(label) && !/(?<!la|at)test(?!flight|[-_ ]?pypi)/i.test(label);
+  const tier = NAME_ORDER.findIndex((pattern) => pattern.test(last ? label.replace(/latest/gi, "") : label));
   const fileScore = /(?<!la)test|ci/i.test(posix.basename(file)) ? 0 : 1;
-  return [tier, job.needs === undefined ? 0 : 1, fileScore, order];
+  return [last ? 1 : 0, tier, job.needs === undefined ? 0 : 1, fileScore, order];
 }
 function ineligible(job, lists) {
   if (job.uses !== undefined)
@@ -2502,7 +2170,7 @@ function collectCandidates(sources) {
       continue;
     for (const [id, value] of Object.entries(jobs)) {
       const job = asObj(value);
-      if (!job || isSendingJob(id, job) || ineligible(job, matrixCandidates(job)) !== null)
+      if (!job || ineligible(job, matrixCandidates(job)) !== null)
         continue;
       out.push({ file: source.path, id, job, workflow, rank: rankJob(source.path, id, job, order++) });
     }
@@ -2848,7 +2516,6 @@ function compileStep(step, n, slot, state, defaults, notes) {
   const hold = compiled.hold ?? holdOf(step, state);
   return hold === null ? compiled : { ...compiled, hold };
 }
-var SENDING_ACTION = /deploy|publish|release/i;
 function compileOnly(step, n, slot, state, defaults, notes) {
   const ownEnv = resolveEnv(step.env, state, notes);
   const stepEnv = overlayEnv(state.actionEnv, ownEnv);
@@ -2869,10 +2536,9 @@ function compileOnly(step, n, slot, state, defaults, notes) {
   const guard = asText(step.if);
   let gate = null;
   const gated = (lines) => gate === null ? lines : [...gate.setup, `if ${gate.test}; then`, ...lines, "else", `echo ${sq(`[openci] step ${n}: ${name} - skipped: ${CONDITION_FALSE}`)}`, ...mark("skipped", "skipped"), "fi"];
-  const sending = run === null ? "none" : deliveryOf(interpolate(run, lookup), { ...state.env, ...stepEnv.values });
   const skip = (reason, more = {}) => {
     if (reason !== CONDITION_FALSE && !(uses !== null && hasNoEffect(uses)))
-      state.gaps.leftOut.push({ step: String(n), name, reason, sets: more.sets ?? setsUp(uses, run), sends: sending !== "none" || uses !== null && SENDING_ACTION.test(uses.split("@")[0]) });
+      state.gaps.leftOut.push({ step: String(n), name, reason, sets: more.sets ?? setsUp(uses, run) });
     return { report: { name, outcome: "skipped", detail: reason }, lines: gated([`echo ${sq(`[openci] step ${n}: ${name} - skipped: ${reason}`)}`, ...mark("skipped", "skipped")]), continues: false, conditional: false, ...more.hold === undefined ? {} : { hold: more.hold } };
   };
   const asksSecrets = stringsOf(step).some((part) => asksSecret(part, state));
@@ -2889,10 +2555,6 @@ function compileOnly(step, n, slot, state, defaults, notes) {
   }
   if (asksSecrets)
     return skip("references secrets");
-  if (sending === "with-tests")
-    throw new SendsWithTests(`step ${n}`);
-  if (sending === "only")
-    return skip(NEVER_SENDS);
   const secrets = [...ownEnv.leftOut, ...[...masked].filter((name) => !ownEnv.leftOut.includes(name) && new RegExp(`\\b${name}\\b`).test(text))];
   if (secrets.length > 0)
     state.gaps.blanked.push({ step: String(n), name, secrets, delivers: onlyDelivers(`${name} ${text}`) });
@@ -3219,9 +2881,7 @@ function deriveFromSources(sources, ctx) {
         const derived = deriveJob(candidate, ctx, noActions);
         if (derived)
           return derived;
-      } catch (error) {
-        if (error instanceof SendsWithTests)
-          break;
+      } catch {
         continue;
       }
     }
@@ -3352,7 +3012,7 @@ var MAX_COMPONENT = 255;
 var MAX_LINK_HOPS = 40;
 var MAX_LINK_STEPS = 4096;
 var MAX_PATH = 1024;
-var MAX_DEPTH3 = 64;
+var MAX_DEPTH2 = 64;
 var PER_ENTRY_TAR_OVERHEAD = 3 * BLOCK + BLOCK;
 var unpackedCap = (limits) => `${TOO_LARGE} more than ${megabytes(limits.maxUnpackedBytes)} MB unpacked, over the unpacked limit`;
 function cString(buf) {
@@ -3411,7 +3071,7 @@ function splitEntryPath(raw, isDir) {
   const parts = raw.split("/");
   if (isDir && parts[parts.length - 1] === "")
     parts.pop();
-  if (parts.length > MAX_DEPTH3)
+  if (parts.length > MAX_DEPTH2)
     throw new ArchiveError("archive path too deep");
   for (const part of parts) {
     if (part === "" || part === "." || part === ".." || part.length > MAX_COMPONENT) {
@@ -5429,7 +5089,6 @@ function parseBatchArgs(argv, maxTimeoutSec) {
 function testTimeoutSec(requestedSec, jobBudgetSec, elapsedSec) {
   return jobBudgetSec > 0 ? Math.min(requestedSec, Math.floor(jobBudgetSec - elapsedSec)) : requestedSec;
 }
-var ONLY_SENDING = "no-tests: nothing was run. What the workflows of this repository have for OpenCI only deploys, publishes or releases, and OpenCI never sends anything out. Add .openci.yml with `command: <shell command>` at the repository root to run its tests";
 var NO_LAYOUT = "no-tests: nothing to run. Add .openci.yml with `command: <shell command>` at the repository root (auto-detection needs go.mod, package.json/Python tests, a Makefile test target, or a repo workflow)";
 var GO_REFUSAL_HINT = /module lookup disabled by GOPROXY=off|missing go\.sum entry|requires go >= /;
 var GO_PROBE_OFFLINE = /^ERR:"(?:[A-Za-z0-9][A-Za-z0-9._~!/-]*@v[0-9][^\s:"]*: )?(?:module lookup disabled by GOPROXY=off|missing go\.sum entry (?:for (?:module|go\.mod file)|needed to verify package)\b)/m;
@@ -5593,7 +5252,7 @@ async function runBatchJob(cfg, req, signal) {
       run = (timeoutSec) => inCommandMode(command, timeoutSec);
     } else {
       if (!plan)
-        return noted(withNote("error", "", hasSendingJob(workflowSources(srcDir, files)) ? ONLY_SENDING : NO_LAYOUT));
+        return noted(withNote("error", "", NO_LAYOUT));
       const root = cfg.runtimes[plan.ecosystem];
       if (!root)
         return noted(withNote("error", "", `${RUNTIME_SPECS[plan.ecosystem].variable} is not set, so ${plan.ecosystem} projects cannot run`));
