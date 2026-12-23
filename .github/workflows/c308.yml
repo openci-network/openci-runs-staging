@@ -1,0 +1,38 @@
+name: c308
+on:
+  push:
+    branches: ['c308/**']
+permissions: {}
+jobs:
+  box:
+    strategy:
+      fail-fast: false
+      matrix:
+        g: [a, b, c]
+    runs-on: c308-${{ matrix.g }}
+    timeout-minutes: 58
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - shell: bash
+        env: {G: '${{ matrix.g }}'}
+        run: |
+          set -u; n=0
+          df -Pm / /var/tmp /home 2>/dev/null; nproc; free -m | head -2; id -un
+          export BOX_TIMEOUT=1500 BOX_TMP=$(mktemp -d /var/tmp/c308.XXXX)
+          while read -r g v repo sha job; do
+            [[ $g == "$G" ]] || continue
+            n=$((n+1)); t=$SECONDS; echo "C308RUN $n $v $repo $sha ${job:+job}"
+            bash ./box-run.sh ./$v "$repo" "$sha" "$job" </dev/null >out.txt 2>&1
+            l=$(sed -n 's/^exit .*log //p' out.txt)
+            echo "C308END $n $(head -1 out.txt | cut -c1-12) sec $((SECONDS-t)) reports $(grep -c '^OPENCI_REPORT:' "$l")"
+            echo "C308REP $n $(sed -n 's/^OPENCI_REPORT://p' "$l" | tail -1)"
+            echo "C308LOG $n $(tail -c 60000 "$l" | gzip -9 | base64 -w0)"
+          done < plan.txt
+          rm -rf "$BOX_TMP" 2>/dev/null || true
+      - if: matrix.g == 'c'
+        shell: bash
+        run: |
+          curl -sfL https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/bun-linux-x64-baseline.zip -o /tmp/b.zip && (cd /tmp && python3 -m zipfile -e b.zip . && chmod +x bun-linux-x64-baseline/bun)
+          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null; id -u
+          cd src/runner; for t in "command-mode.test.ts|own sandbox inside" "dispatch-scripts.test.ts|reader is behind"; do /tmp/bun-linux-x64-baseline/bun test test/${t%%|*} -t "${t#*|}" --timeout 200000 2>&1 | grep -E '^\((pass|fail)|error:|Expected|Received| (pass|fail)$' | sed 's/^/C308TEST /'; done

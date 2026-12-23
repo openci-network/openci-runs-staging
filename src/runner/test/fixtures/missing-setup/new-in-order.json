@@ -1,0 +1,17 @@
+{
+ "status": "failed",
+ "log": "[openci] note: 이 기기는 중첩 샌드박스를 지원하지 않습니다 (this runner does not support nested sandboxes)\n[openci] derived from .github/workflows/ci.yml, job test (test): 3 steps\n[openci] step 1: actions/checkout@v4\n[openci] installing git ca-certificates\ndebconf: delaying package configuration, since apt-utils is not installed\nW: chown to root:adm of file /var/log/apt/term.log failed - OpenLog (22: Invalid argument)\n[openci] step 2: extractions/setup-just@v3 - skipped: unsupported action extractions/setup-just@v3\n[openci] step 3: version\nbash: line 1: just: command not found\n[openci] step 3 failed (exit 127)\n",
+ "scope": {
+  "ran": "test",
+  "jobs": 1,
+  "total": 1,
+  "more": false,
+  "notRun": [],
+  "tests": 0,
+  "leftOut": [
+   "step 2: extractions/setup-just@v3 - unsupported action extractions/setup-just@v3"
+  ],
+  "leftOutTotal": 1,
+  "notCode": null
+ }
+}

@@ -1,0 +1,125 @@
+name: OpenCI
+run-name: "OpenCI ${{ inputs.run_id }} ${{ inputs.repo }}@${{ inputs.sha }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: 'Public repository to test, owner/name'
+        required: true
+        type: string
+      sha:
+        description: 'Full 40-character lowercase commit SHA'
+        required: true
+        type: string
+      run_id:
+        description: 'Run identifier (UUID)'
+        required: true
+        type: string
+      timeout_sec:
+        description: 'Test timeout in seconds, 1..10800'
+        required: true
+        type: string
+      command_b64:
+        description: 'Optional base64 of the shell command to run instead of auto-detected tests'
+        required: false
+        default: ''
+        type: string
+      job_b64:
+        description: 'Optional base64 of UTF-8 JSON selecting one workflow job, matrix combination and event'
+        required: false
+        default: ''
+        type: string
+      proxy_token:
+        description: 'Optional short-lived token for registry access through the OpenCI proxy'
+        required: false
+        default: ''
+        type: string
+
+      runner_label:
+        description: 'Optional extra runner label, for jobs that need a bigger machine'
+        required: false
+        default: ''
+        type: string
+      visibility:
+        description: 'Optional: public when nothing of the job is private (repository, secrets), else private or unknown; none counts as unknown; only a public job may use the disk of a runner that works in memory'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  openci:
+    name: OpenCI
+    runs-on: ${{ fromJSON(inputs.runner_label == '' && '["self-hosted","fishbowl"]' || format('["self-hosted","fishbowl",{0}]', toJSON(inputs.runner_label))) }}
+    timeout-minutes: 181
+    steps:
+      # Inputs reach a step as env, which GitHub prints in the public log: the token is read from the event file and masked before any step gets it.
+      - name: Mask the token
+        run: |
+          token=$(grep -oE '"proxy_token": *"[A-Za-z0-9._-]+"' "$GITHUB_EVENT_PATH" | cut -d'"' -f4) || true
+          if [[ -n $token ]]; then echo "::add-mask::$token"; fi
+
+      - name: Fetch pinned scripts
+        env:
+          OPENCI_SELF_REPO: ${{ github.repository }}
+          OPENCI_SELF_SHA: ${{ github.sha }}
+        run: |
+          export LC_ALL=C
+          fail() { echo 'OPENCI_REPORT:eyJzdGF0dXMiOiJlcnJvciIsImxvZyI6ImNvdWxkIG5vdCBmZXRjaCB0aGUgT3BlbkNJIGJ1bmRsZSJ9'; exit 1; }
+          [[ $OPENCI_SELF_REPO =~ ^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$ ]] || fail
+          [[ $OPENCI_SELF_SHA =~ ^[0-9a-f]{40}$ ]] || fail
+          # Whether no proxy address can hold a login. Only then is a tool's error text shown: curl prints an address it cannot parse in full, and
+          # a password can be cut, decoded or misplaced in it. run.sh has the same function: change both together.
+          no_proxy_login() {
+            local address plain='^((https?|socks(4a?|5h?)?):/{1,3})?([a-z0-9._-]+|\[[0-9a-f:.]+\])(:[0-9]*)?/?$'
+            for address in "${https_proxy-}" "${HTTPS_PROXY-}" "${all_proxy-}" "${ALL_PROXY-}"; do
+              if [[ -n $address && ! ${address,,} =~ $plain ]]; then return 1; fi
+            done
+          }
+          dir="$RUNNER_TEMP/openci"
+          rm -rf "$dir"
+          mkdir -m 700 "$dir"
+          base="https://raw.githubusercontent.com/$OPENCI_SELF_REPO/$OPENCI_SELF_SHA/openci"
+          for file in run.sh sandbox.sh provision.sh docker-shim.sh report.mjs batch.js; do
+            status=0
+            error=$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --silent --show-error --max-redirs 0 \
+              --retry 3 --connect-timeout 15 --max-time 60 --max-filesize 4194304 \
+              --output "$dir/$file" "$base/$file" 2>&1) || status=$?
+            if ((status != 0)); then
+              if ! no_proxy_login; then error="(withheld: the source proxy's address may hold a login)"; fi
+              echo "openci: could not fetch $file (curl exit $status): $error"
+              fail
+            fi
+          done
+
+      - name: Run tests in the sandbox
+        env:
+          OPENCI_REPO: ${{ inputs.repo }}
+          OPENCI_SHA: ${{ inputs.sha }}
+          OPENCI_RUN_ID: ${{ inputs.run_id }}
+          OPENCI_TIMEOUT_SEC: ${{ inputs.timeout_sec }}
+          OPENCI_COMMAND_B64: ${{ inputs.command_b64 }}
+          OPENCI_JOB_B64: ${{ inputs.job_b64 }}
+          OPENCI_PROXY_TOKEN: ${{ inputs.proxy_token }}
+          OPENCI_VISIBILITY: ${{ inputs.visibility }}
+        run: bash "$RUNNER_TEMP/openci/run.sh"
+
+      - name: Clean up
+        if: always()
+        run: |
+          label="openci.job=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if command -v docker >/dev/null 2>&1; then
+            docker ps -aq --filter "label=$label" 2>/dev/null | xargs -r docker rm -f >/dev/null 2>&1 || true
+            docker rmi -f "openci-empty:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >/dev/null 2>&1 || true
+            docker images -q --filter 'reference=openci-root:*' 2>/dev/null | xargs -r docker rmi -f >/dev/null 2>&1 || true
+          fi
+          work=$(readlink -f "$RUNNER_TEMP/openci/work" || true)
+          chmod -R u+w "$RUNNER_TEMP/openci" ${work:+"$work"} 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/openci" ${work:+"$work"}

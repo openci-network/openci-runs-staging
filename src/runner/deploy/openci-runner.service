@@ -1,0 +1,36 @@
+[Unit]
+Description=OpenCI execution worker (one-shot)
+Documentation=file:///opt/openci-runner/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=openci-runner
+Group=openci-runner
+WorkingDirectory=/opt/openci-runner
+EnvironmentFile=/etc/openci-runner/runner.env
+LoadCredential=worker-token:/etc/openci-runner/worker-token
+Environment=OPENCI_TOKEN_FILE=%d/worker-token
+Environment=OPENCI_WORK_DIR=/var/lib/openci-runner/work
+ExecStart=/usr/local/bin/bun /opt/openci-runner/src/main.ts --max-jobs 1
+RuntimeMaxSec=1500
+StateDirectory=openci-runner
+StateDirectoryMode=0700
+
+# Outer cgroup limits: the kernel-enforced aggregate bound behind the worker's own watchdog.
+MemoryMax=6G
+MemorySwapMax=0
+TasksMax=1024
+CPUQuota=400%
+
+# Hardening that keeps unprivileged user namespaces (needed by bubblewrap) usable.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes

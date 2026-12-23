@@ -1,0 +1,19 @@
+a O openci-network/mhc-fork 1088612e25e959a81cc1a3bb7102ebef42838989 
+a N openci-network/mhc-fork 1088612e25e959a81cc1a3bb7102ebef42838989 
+b O openci-network/starpilot-fork 88d34bc7b5be9a06def3b445bc67d00e17804fe5 
+b N openci-network/starpilot-fork 88d34bc7b5be9a06def3b445bc67d00e17804fe5 
+b O openci-network/starpilot-fork daf01ae6453136b9376d78f7e6b2b049951cadf8 
+b N openci-network/starpilot-fork daf01ae6453136b9376d78f7e6b2b049951cadf8 
+b O openci-network/cliproxyapiplus-fork 3bd1191f2c4ad39f43f13927000eba341eab5c54 
+b N openci-network/cliproxyapiplus-fork 3bd1191f2c4ad39f43f13927000eba341eab5c54 
+b O openci-network/ferryx-fork 6cf6d4118de0b0af95e0322c139528174cc80918 
+b N openci-network/ferryx-fork 6cf6d4118de0b0af95e0322c139528174cc80918 
+c O openci-network/openci-runs-staging 7d10bac721f85ce2f6eddd299e61efa804ce9ad4 
+c N openci-network/openci-runs-staging 7d10bac721f85ce2f6eddd299e61efa804ce9ad4 
+c N openci-network/openci-runs-staging 90571b3035feea2aece961ce61a2d9ba9497f648 
+c N openci-network/demo-ci 42714085819e99f7f48407ab9a8db225c7c36b1e 
+c N openci-network/demo-ci b826d3f3203382722feeb61a7b6a95058ae3f40a 
+c N openci-network/demo-ci dd655b1da3bf1cb466e423f1218b1d9e16e93b27 
+c N openci-network/demo-ci 7eeef551146e437bfa0b7266a10d88236c2f0af3 
+c N openci-network/mhc-fork 1088612e25e959a81cc1a3bb7102ebef42838989 eyJmaWxlIjoiLmdpdGh1Yi93b3JrZmxvd3MvY2kueW1sIiwiam9iIjoicmVwby1jaGVja3MiLCJtYXRyaXgiOnt9LCJldmVudCI6eyJuYW1lIjoicHVsbF9yZXF1ZXN0IiwiYWN0aW9uIjoic3luY2hyb25pemUiLCJoZWFkUmVmIjoidG9waWMiLCJiYXNlUmVmIjoibWFpbiJ9fQ== 
+c N openci-network/mhc-fork 1088612e25e959a81cc1a3bb7102ebef42838989 eyJmaWxlIjoiLmdpdGh1Yi93b3JrZmxvd3MvY2kueW1sIiwiam9iIjoidGVzdCIsIm1hdHJpeCI6eyJzaGFyZCI6MX0sImV2ZW50Ijp7Im5hbWUiOiJwdWxsX3JlcXVlc3QiLCJhY3Rpb24iOiJzeW5jaHJvbml6ZSIsImhlYWRSZWYiOiJ0b3BpYyIsImJhc2VSZWYiOiJtYWluIn19 
