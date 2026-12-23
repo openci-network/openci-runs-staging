@@ -1,0 +1,20 @@
+name: c308
+on:
+  push:
+    branches: ['c308/**']
+permissions: {}
+jobs:
+  box:
+    runs-on: c308-d
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - shell: bash
+        run: |
+          set +e +o pipefail
+          curl -sfL https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/bun-linux-x64-baseline.zip -o /tmp/b.zip && (cd /tmp && python3 -m zipfile -e b.zip . && chmod +x bun-linux-x64-baseline/bun)
+          echo "C308TEST uid $(id -u) apparmor_userns=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo none) $(uname -r)"
+          command -v bwrap || { sudo apt-get update -q && sudo apt-get install -y -q bubblewrap; } >/dev/null 2>&1
+          cd src/runner
+          for t in "command-mode.test.ts|own sandbox inside" "dispatch-scripts.test.ts|reader is behind"; do /tmp/bun-linux-x64-baseline/bun test test/${t%%|*} -t "${t#*|}" --timeout 200000 > out.txt 2>&1; grep -E '^\((pass|fail)|^error:|^ *[0-9]+ (pass|fail)$' out.txt | sed 's/^/C308TEST /'; grep -q '(fail)' out.txt && tail -60 out.txt; done; true
