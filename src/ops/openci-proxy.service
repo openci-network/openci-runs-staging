@@ -1,0 +1,38 @@
+[Unit]
+Description=OpenCI egress proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=openci
+Group=openci
+WorkingDirectory=/srv/openci/proxy
+ExecStart=/usr/local/bin/bun run /srv/openci/proxy/main.ts
+EnvironmentFile=/etc/openci/proxy.env
+Environment=HOME=/var/lib/openci-proxy
+StateDirectory=openci-proxy
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+ReadOnlyPaths=/srv/openci/proxy /etc/openci
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+# 443 같은 특권 포트를 쓰려면 OPENCI_PROXY_PORT를 1024 이상으로 두고 앞단에서 매핑한다.
+LimitCORE=0
+LimitNOFILE=65536
+MemoryMax=1G
+TasksMax=512
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=Sparse fallback schedule for the OpenCI execution worker
+
+[Timer]
+OnCalendar=*:0/15
+RandomizedDelaySec=60
+Persistent=false
+
+[Install]
+WantedBy=timers.target

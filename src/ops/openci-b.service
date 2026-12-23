@@ -1,0 +1,39 @@
+[Unit]
+Description=OpenCI control service (fishbowl buyer, port 18789)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=openci
+Group=openci
+WorkingDirectory=/srv/openci/pr-queue-b
+ExecStart=/srv/openci/bin/bun server/main.ts
+EnvironmentFile=/etc/openci/control.env
+EnvironmentFile=/etc/openci/pr-queue.env
+EnvironmentFile=/etc/openci/pr-queue-b.env
+# 발주 설정(키 경로·하루 상한·OPENCI_BUY=1). 파일이 없으면 발주 꺼짐.
+EnvironmentFile=-/etc/openci/buyer.env
+Environment=HOME=/var/lib/openci
+StateDirectory=openci
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+LimitCORE=0
+MemoryMax=512M
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target

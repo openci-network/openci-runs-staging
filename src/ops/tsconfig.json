@@ -1,0 +1,5 @@
+{
+  "extends": "../runner/tsconfig.json",
+  "compilerOptions": { "typeRoots": ["../runner/node_modules/@types"] },
+  "include": ["./batch.ts", "./batch.test.ts", "./duplicate-run-guard.test.ts", "./promo-grant.test.ts", "./run-refund.test.ts"]
+}

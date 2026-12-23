@@ -1,0 +1,5 @@
+.env
+.env.*
+.openai/
+.DS_Store
+node_modules

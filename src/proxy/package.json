@@ -1,0 +1,15 @@
+{
+  "name": "openci-proxy",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCI egress proxy: lets sandboxed CI jobs reach only package registries.",
+  "scripts": {
+    "start": "bun main.ts",
+    "typecheck": "bun check --no-script",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.0"
+  }
+}

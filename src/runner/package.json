@@ -1,0 +1,17 @@
+{
+  "name": "openci-runner",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCI MVP execution worker: fetches an allowlisted pinned Go source and runs `go test` inside a rootless bubblewrap sandbox.",
+  "scripts": {
+    "start": "bun src/main.ts",
+    "batch": "bun src/batch.ts",
+    "check:sandbox": "bun src/main.ts --check",
+    "typecheck": "bun check --no-script",
+    "test": "bun test --timeout 300000"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.0"
+  }
+}

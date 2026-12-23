@@ -1,0 +1,39 @@
+[Unit]
+Description=OpenCI control service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=openci
+Group=openci
+WorkingDirectory=/srv/openci/pr-queue
+ExecStart=/srv/openci/bin/bun server/main.ts
+EnvironmentFile=/etc/openci/control.env
+EnvironmentFile=/etc/openci/pr-queue.env
+# 18788 슬롯(a). b 슬롯(openci-b.service, 18789)과 번갈아 무중단 전환한다.
+Environment=OPENCI_FISHBOWL_ONLY=1
+EnvironmentFile=-/etc/openci/buyer.env
+Environment=HOME=/var/lib/openci
+StateDirectory=openci
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+LimitCORE=0
+MemoryMax=512M
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target
