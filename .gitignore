@@ -1,0 +1,17 @@
+playground
+.idea
+.claude/settings.local.json
+__pycache__
+*.pyc
+build
+dist
+test_junkie.egg-info
+.pytest_cache
+.coverage
+.coverage.*
+.resources*
+coverage.xml
+test_*.html
+test_*.xml
+pytest_output.txt
+tj_output.txt
